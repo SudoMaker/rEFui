@@ -93,3 +93,35 @@ for (const failedTick of [false, true]) {
 		assert.match(child.stderr, /Error: renderer removal failure/)
 	})
 }
+
+test('Fn keeps its owner cleanup store bounded across overlapping replacements', async function () {
+	const R = createHTMLRenderer()
+	const current = signal(0)
+	const cleaned = []
+	const instance = createComponent(Fn, {}, function () {
+		const value = current.value
+		return function () {
+			onDispose(() => cleaned.push(value))
+			return R.c('i', null, value)
+		}
+	})
+	const root = R.c('main', null, render(instance, R))
+	await nextTick()
+	const store = instance.disposers
+	const initialLength = store.length
+	try {
+		for (let i = 1; i <= 128; i++) {
+			current.value = i
+			await nextTick()
+			assert.equal(instance.disposers, store)
+			assert.equal(store.length, initialLength)
+			assert.equal(R.serialize(root), `<main><i>${i}</i></main>`)
+		}
+		assert.deepEqual(cleaned, Array.from({ length: 128 }, (_, i) => i))
+	} finally {
+		dispose(instance)
+		await nextTick()
+	}
+	assert.deepEqual(cleaned, Array.from({ length: 129 }, (_, i) => i))
+	assert.equal(R.serialize(root), '<main></main>')
+})

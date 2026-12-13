@@ -228,9 +228,11 @@ function retireOwnerDisposer(store, disposer) {
 	store[pos] = nop
 	// Active walks use a snapshot length. Shrinking during callbacks could
 	// move a late registration into that snapshot, so never trim there.
-	if (pos !== store.length - 1 || !privateDisposerStores.has(store) || disposerStack.includes(store)) return
+	const last = store.length - 1
+	if (pos < last - 1 || !privateDisposerStores.has(store) || disposerStack.includes(store)) return
 	let end = pos
 	while (end && store[end - 1] === nop) end--
+	if (pos === last - 1) store[end++] = store[last]
 	store.length = end
 }
 

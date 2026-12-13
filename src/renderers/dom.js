@@ -245,7 +245,9 @@ function createDOMRenderer({
 		bind(handler, val)
 	}
 
-	const getPropSetter = cachedStrKeyNoFalsy(function(prop) {
+	let pendingProps
+	const getPropSetter = cachedStrKeyNoFalsy(resolvePropSetter)
+	function resolvePropSetter(prop, allowDefer = true) {
 		prop = propAliases[prop] || prop
 		const [prefix, key] = splitFirst(prop, ':')
 		if (key) {
@@ -275,6 +277,16 @@ function createDOMRenderer({
 				case 'attr': {
 					return function(node, val) {
 						return setAttr(node, key, val)
+					}
+				}
+				case 'defer': {
+					if (!allowDefer) return nop
+					const setter = resolvePropSetter(key, false)
+					return function(node, value) {
+						const pending = pendingProps ??= new WeakMap()
+						let queue = pending.get(node)
+						if (!queue) pending.set(node, queue = [])
+						queue.push(setter, value)
 					}
 				}
 				case 'prop': {
@@ -310,7 +322,7 @@ function createDOMRenderer({
 			}
 		}
 		return assign
-	})
+	}
 
 	function setProps(node, props) {
 		for (let prop in props) getPropSetter(prop)(node, props[prop])
@@ -336,7 +348,20 @@ function createDOMRenderer({
 		useMacro
 	}
 
-	return createRenderer(nodeOps, rendererID)
+	const renderer = createRenderer(nodeOps, rendererID)
+	const createElement = renderer.createElement
+	renderer.c = renderer.createElement = function(tag) {
+		const node = createElement.apply(null, arguments)
+		if (pendingProps && typeof tag === 'string') {
+			const queue = pendingProps.get(node)
+			if (queue) {
+				pendingProps.delete(node)
+				for (let i = 0; i < queue.length; i += 2) queue[i](node, queue[i + 1])
+			}
+		}
+		return node
+	}
+	return renderer
 }
 
 export { createDOMRenderer, defaultRendererID }

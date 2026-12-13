@@ -663,3 +663,100 @@ test('Reflow marks abstract nodes and preserves component and async props until 
 	assert.equal(R.serialize(node), '<i>async</i>')
 	dispose(view)
 })
+
+test('DOM defer writes after children, keeps ref timing, and binds signals', async function () {
+	const doc = createRecordingDocument()
+	const createElement = doc.createElement
+	const trace = []
+	doc.createElement = function (tag) {
+		const node = createElement(tag)
+		if (tag !== 'select') return node
+		let value = ''
+		Object.defineProperty(node, 'value', {
+			get() { return value },
+			set(next) {
+				trace.push(['value', next, this.childNodes.length])
+				if (this.childNodes.some(option => option.value === next)) value = next
+			}
+		})
+		Object.defineProperty(node, 'selectedIndex', {
+			set(next) { trace.push(['index', next, this.childNodes.length]) }
+		})
+		return node
+	}
+	const R = createDOMRenderer({ doc, propAliases: { choice: 'value' } })
+	const selected = signal('b')
+	const wrap = runtime.wrap(R)
+	const instance = createComponent(function () {
+		return function () {
+			return wrap.jsxs('select', {
+				id: 'picker',
+				'defer:choice': selected,
+				'defer:selectedIndex': 1,
+				$ref(node) {
+					trace.push(['ref', node.id, node.childNodes.length])
+					// A deferred property on a reentrant creation must not consume
+					// or overwrite the outer element's pending props.
+					R.c('select', { 'defer:value': 'inner' }, R.c('option', { value: 'inner' }))
+				},
+				children: [R.c('option', { value: 'a' }), R.c('option', { value: 'b' })]
+			})
+		}
+	})
+	const node = render(instance, R)
+	assert.equal(node.value, 'b')
+	assert.deepEqual(trace, [
+		['ref', 'picker', 0],
+		['value', 'inner', 1],
+		['value', 'b', 2],
+		['index', 1, 2]
+	])
+	assert.equal(node['defer:value'], undefined)
+	selected.value = 'a'
+	await nextTick()
+	assert.equal(node.value, 'a')
+	assert.deepEqual(trace.at(-1), ['value', 'a', 2])
+	dispose(instance)
+	selected.value = 'b'
+	await nextTick()
+	assert.equal(node.value, 'a')
+})
+
+test('defer composes with DOM directives and aliases', function () {
+	const doc = createRecordingDocument()
+	const R = createDOMRenderer({ doc, propAliases: { later: 'defer:prop:metadata' } })
+	const seen = []
+	const node = R.c('button', {
+		'attr:title': 'eager',
+		'defer:attr:title': 'ready',
+		'defer:on:change': () => seen.push('change'),
+		later: 'kept',
+		$ref(el) {
+			assert.equal(el.attributes.get('title'), 'eager')
+			assert.equal(el.metadata, undefined)
+			el.dispatch('change')
+		}
+	}, R.c('span'))
+	assert.equal(node.attributes.get('title'), 'ready')
+	assert.equal(node.metadata, 'kept')
+	node.dispatch('change')
+	assert.deepEqual(seen, ['change'])
+})
+
+test('DOM defer runs once for an empty element through createElement', function () {
+	const doc = createRecordingDocument()
+	const R = createDOMRenderer({ doc })
+	const trace = []
+	const node = R.createElement('div', {
+		'defer:ready': 'yes',
+		$ref(el) {
+			Object.defineProperty(el, 'ready', {
+				set(value) { trace.push([value, this.childNodes.length]) }
+			})
+			assert.deepEqual(trace, [])
+		}
+	})
+	assert.deepEqual(trace, [['yes', 0]])
+	R.appendNode(node, R.c('span'))
+	assert.deepEqual(trace, [['yes', 0]])
+})

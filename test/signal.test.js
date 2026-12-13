@@ -1552,7 +1552,7 @@ test('private disposer compaction preserves active cleanup order and batch flags
 	assert.deepEqual(calls, [['first', true], ['last', undefined], ['middle', true]])
 })
 
-test('repeated child disposal compacts only trailing slots of an internal store', function () {
+test('repeated child disposal compacts trailing slots and preserves one overlapping child', function () {
 	const owner = new EffectScope()
 	const createChild = function () { return new EffectScope() }
 	const first = owner._call(createChild)
@@ -1560,8 +1560,8 @@ test('repeated child disposal compacts only trailing slots of an internal store'
 	const store = owner.disposers
 
 	first.destroy()
-	assert.equal(store.length, 2)
-	assert.equal(store[1], last.destroy)
+	assert.equal(store.length, 1)
+	assert.equal(store[0], last.destroy)
 	last.destroy()
 	assert.equal(store.length, 0)
 
