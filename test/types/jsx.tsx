@@ -14,6 +14,9 @@ export function App() {
 			<For entries={entries} track="id">
 				{({ item }) => <div>{item.label}</div>}
 			</For>
+			<For entries={entries} track="id" reactive>
+				{({ item }) => <div>{item.value.label}</div>}
+			</For>
 			<UnKeyed entries={entries}>
 				{({ item }) => <div>{item.value.label}</div>}
 			</UnKeyed>

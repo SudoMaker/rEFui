@@ -3,6 +3,7 @@ import test from 'node:test'
 
 import { Async, createComponent, dispose, render } from 'refui/components'
 import { createDOMRenderer } from 'refui/dom'
+import { isProduction } from 'refui/constants'
 import { createHTMLRenderer } from 'refui/html'
 import { createRenderer } from 'refui/renderer'
 import devRuntime from 'refui/jsx-dev-runtime'
@@ -569,6 +570,47 @@ test('DOM renderer applies aliases, namespaces, directives, macros, reactive pro
 	})
 	const marked = R.c('div', { 'm:mark': 5 })
 	assert.equal(marked.marked, 5)
+})
+
+/** Native layout belongs to the document. Range markers remain ordinary DOM nodes. */
+test('native layout batching preserves anchor types and an explicit sync policy', function () {
+	const doc = createRecordingDocument()
+	doc.layoutScheduling = 'sync'
+	createDOMRenderer({ doc })
+	assert.equal(doc.layoutScheduling, 'sync')
+	doc.registerNativeElement = () => {}
+	const R = createDOMRenderer({ doc })
+	assert.equal(doc.layoutScheduling, 'microtask')
+	assert.equal(R.createAnchor().nodeType, 3)
+	assert.equal(R.createAnchor('range', true).nodeType, 8)
+	createDOMRenderer({ doc, layoutScheduling: 'sync' })
+	assert.equal(doc.layoutScheduling, 'sync')
+})
+
+/** Bindings validate the final native name once, even for reactive properties. */
+test('unknown native JSX properties warn only in development', async function (t) {
+	const warn = t.mock.method(console, 'warn', () => {})
+	const doc = createRecordingDocument()
+	createDOMRenderer({ doc }).c('div', { custom: 12 })
+	doc.registerNativeElement = () => {}
+	const R = createDOMRenderer({ doc, propAliases: { rotation: 'frameCenterRotation', title: 'data' } })
+	const angle = signal(90)
+	const view = R.createNode('view')
+	view.localName = 'view'
+	Object.defineProperty(view, 'writeOnly', {
+		get() { throw new Error('validation invoked a getter') },
+		set(value) { this.lastWrite = value }
+	})
+	R.setProps(view, {
+		title: 'text', rotation: angle, writeOnly: 42, 'prop:metadata': 'allowed',
+		'attr:name': 'a', 'data-tag': 'b', 'on:change': () => {}
+	})
+	angle.value = 180
+	await nextTick()
+	assert.equal(view.lastWrite, 42)
+	assert.equal(view.frameCenterRotation, 180)
+	assert.equal(warn.mock.callCount(), isProduction ? 0 : 1)
+	if (!isProduction) assert.match(warn.mock.calls[0].arguments[0], /frameCenterRotation.*<view>/)
 })
 
 test('DOM renderer provides once and passive event fallbacks when option detection is unavailable', async function () {

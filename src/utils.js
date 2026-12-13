@@ -44,7 +44,8 @@ export function cachedStrKeyNoFalsy(handler) {
 }
 
 export function removeFromArr(arr, val) {
-  const index = arr.indexOf(val)
+  // Keyed lists use Map identity. indexOf alone cannot find a NaN key.
+  const index = Number.isNaN(val) ? arr.findIndex(Number.isNaN) : arr.indexOf(val)
   if (index > -1) {
     arr.splice(index, 1)
   }

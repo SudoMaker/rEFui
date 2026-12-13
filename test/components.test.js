@@ -527,6 +527,230 @@ test('For keeps indexed row effects owned by their detached item scopes', async 
 	assert.equal(seen.length, settledCount)
 })
 
+/** A move and an immutable edit must reuse the same native row and effect scope. */
+test('reactive For follows keyed replacements, moves and disposal', async function () {
+	const { R, root } = createInstrumentedTreeRenderer()
+	const entries = signal([{ id: 0, label: 'zero' }, { id: 1, label: 'one' }])
+	const created = []
+	let api
+	const view = createComponent(For, {
+		entries, track: 'id', indexed: true, reactive: true,
+		expose(value) { api = value }
+	}, function ({ item, index }) {
+		const node = R.c('row')
+		created.push({ node, item })
+		watch(function () { node.value = [item.value.label, index.value] })
+		return node
+	})
+	R.appendNode(root, render(view, R))
+	await nextTick()
+	const [zero, one] = created
+	const edited = { id: 1, label: 'edited' }
+	entries.value = [edited, entries.peek()[0]]
+	await nextTick()
+	assert.deepEqual(created, [zero, one])
+	assert.deepEqual(root.children.slice(1, -1), [one.node, zero.node])
+	assert.deepEqual(one.node.value, ['edited', 0])
+	assert.deepEqual(zero.node.value, ['zero', 1])
+	assert.equal(api.getItem(1), edited)
+	api.remove(1)
+	await nextTick()
+	assert.equal(api.getItem(1), undefined)
+	assert.equal(one.item.connected, false)
+	assert.equal(zero.item.connected, true)
+	entries.value = [edited]
+	await nextTick()
+	assert.equal(zero.item.connected, false)
+	assert.notEqual(created[2].item, one.item)
+	api.clear()
+	await nextTick()
+	assert.equal(created[2].item.connected, false)
+	assert.equal(api.getItem(1), undefined)
+	dispose(view)
+})
+
+/** Commands issued before the pending reconciliation must edit the latest source. */
+test('reactive For removes and clears pending replacements by key', async function () {
+	const { R, root } = createInstrumentedTreeRenderer()
+	const entries = signal([{ id: NaN }, { id: 'keep' }])
+	const created = []
+	let api
+	const view = createComponent(For, {
+		entries, track: 'id', reactive: true,
+		expose(value) { api = value }
+	}, ({ item }) => {
+		created.push(item)
+		return R.c('row')
+	})
+	R.appendNode(root, render(view, R))
+	const retained = root.children[2]
+	const replacement = { id: 'keep' }
+	entries.value = [replacement, { id: NaN }, { id: -0 }]
+	api.remove(NaN)
+	api.remove(0)
+	assert.deepEqual(entries.peek(), [replacement])
+	await nextTick()
+	assert.deepEqual(root.children.slice(1, -1), [retained])
+	assert.equal(api.getItem('keep'), replacement)
+	assert.equal(api.getItem(NaN), undefined)
+	api.clear()
+	entries.value = [{ id: 'pending' }]
+	api.clear()
+	assert.deepEqual(entries.peek(), [])
+	await nextTick()
+	assert.equal(created.length, 2)
+	assert.equal(root.children.length, 2)
+	dispose(view)
+})
+
+/** A static snapshot has no signal to notify, so reject edits before any splice or disposal. */
+test('For rejects edits to a static snapshot without changing data or rows', function () {
+	const row = { id: 1 }
+	for (const snapshot of [[], [row]]) {
+		const { R, root } = createInstrumentedTreeRenderer()
+		const entries = snapshot.slice()
+		let api
+		const view = createComponent(For, {
+			entries, track: 'id', reactive: true,
+			expose(value) { api = value }
+		}, () => R.c('row'))
+		R.appendNode(root, render(view, R))
+		const original = root.children.slice()
+		assert.throws(() => api.remove(1), /entries signal/)
+		assert.throws(() => api.clear(), /entries signal/)
+		assert.deepEqual(entries, snapshot)
+		assert.deepEqual(root.children, original)
+		assert.equal(api.getItem(1), snapshot[0])
+		dispose(view)
+	}
+})
+
+/** Stable identity skips structural work, including for falsy property keys. */
+test('reactive For publishes only changed records in a stable sequence', async function () {
+	const { R, root, stats } = createInstrumentedTreeRenderer()
+	const entries = signal([[0, 'zero'], [1, 'one']])
+	const seen = []
+	const view = createComponent(For, { entries, track: 0, reactive: true }, ({ item }) => {
+		const node = R.c('row')
+		watch(() => { seen.push(item.value[1]) })
+		return node
+	})
+	R.appendNode(root, render(view, R))
+	await nextTick()
+	const original = root.children.slice()
+	const before = { ...stats }
+	entries.value = [entries.peek()[0], [1, 'updated']]
+	await nextTick()
+	assert.deepEqual(seen, ['zero', 'one', 'updated'])
+	assert.deepEqual(root.children, original)
+	assert.deepEqual(stats, before)
+	dispose(view)
+})
+
+/** Switching from a stable sequence to a partial reorder must not repeat key getters. */
+test('reactive For reads each key once through a shared prefix and reorder', async function () {
+	const { R, root } = createInstrumentedTreeRenderer()
+	let reads = 0
+	function row(id) {
+		return { get id() { reads++; return id } }
+	}
+	const entries = signal([row(NaN), row(1), row(2)])
+	const view = createComponent(For, { entries, track: 'id', reactive: true }, () => R.c('row'))
+	R.appendNode(root, render(view, R))
+	const [a, b, c] = root.children.slice(1, -1)
+	assert.equal(reads, 3)
+	entries.value = [row(NaN), row(1), row(2)]
+	await nextTick()
+	assert.equal(reads, 6)
+	entries.value = [row(NaN), row(2), row(1)]
+	await nextTick()
+	assert.equal(reads, 9)
+	assert.deepEqual(root.children.slice(1, -1), [a, c, b])
+	dispose(view)
+})
+
+/**
+ * Three high-key matches leave exactly the selected number of pending
+ * rows. Removing one old record also leaves a stale key in the old map.
+ * Verify the published map while the renderer is applying moves, not only
+ * after the discarded map and its integer positions are gone.
+ */
+test('reactive For preserves rows and record lookup across the late index switch', async function () {
+	for (const pending of [63, 64, 65]) {
+		for (const shape of ['zero-first', 'zero-last', 'insert']) {
+			const { R, root } = createInstrumentedTreeRenderer()
+			const removed = pending + 3
+			const initial = Array.from({ length: removed + 1 }, (_, id) => ({ id, label: 'old' }))
+			const entries = signal(initial)
+			const created = new Map()
+			let api
+			const view = createComponent(For, {
+				entries, track: 'id', indexed: true, reactive: true,
+				expose(value) { api = value }
+			}, function ({ item, index }) {
+				const node = R.c('row')
+				created.set(item.peek().id, { node, item })
+				watch(function () { node.value = [item.value.label, index.value] })
+				return node
+			})
+			R.appendNode(root, render(view, R))
+			await nextTick()
+
+			const order = initial.slice(0, -1).map(row => row.id).reverse()
+			if (shape !== 'zero-last') order.splice(3, 0, order.pop())
+			if (shape === 'insert') order.splice(4, 0, removed + 1)
+			const edited = order.map(id => ({ id, label: 'new-' + id }))
+			const latestZero = edited.find(row => row.id === 0)
+			const zero = created.get(0)
+			let lookedUp = false
+			const insertBefore = R.insertBefore
+			R.insertBefore = function (node, anchor) {
+				lookedUp = true
+				assert.equal(api.getItem(0), latestZero)
+				assert.equal(api.getItem(removed), undefined)
+				return insertBefore(node, anchor)
+			}
+			entries.value = edited
+			await nextTick()
+			assert.equal(lookedUp, true)
+			assert.equal(created.get(0), zero)
+			assert.equal(created.get(removed).item.connected, false)
+			assert.equal(created.size, initial.length + (shape === 'insert' ? 1 : 0))
+			assert.deepEqual(root.children.slice(1, -1), order.map(id => created.get(id).node))
+			assert.deepEqual(root.children.slice(1, -1).map(node => node.value),
+				edited.map((row, index) => [row.label, index]))
+			for (const row of edited) assert.equal(api.getItem(row.id), row)
+			dispose(view)
+		}
+	}
+})
+
+test('For uses Map identity for NaN keys during movement and partial removal', async function () {
+	const { R, root } = createInstrumentedTreeRenderer()
+	const rows = [{ id: NaN }, { id: 0 }]
+	const entries = signal(rows)
+	const view = createComponent(For, { entries, track: 'id' }, () => R.c('row'))
+	R.appendNode(root, render(view, R))
+	const [a, b] = root.children.slice(1, -1)
+	entries.value = [rows[1], rows[0]]
+	await nextTick()
+	assert.deepEqual(root.children.slice(1, -1), [b, a])
+	entries.value = [rows[1]]
+	await nextTick()
+	assert.deepEqual(root.children.slice(1, -1), [b])
+	dispose(view)
+})
+
+test('reactive For requires a unique key for each record', function () {
+	const { R } = createInstrumentedTreeRenderer()
+	assert.throws(() => For({ reactive: true, entries: [] }), /track key/)
+	const view = createComponent(For, {
+		reactive: true, track: 'id', entries: [{ id: 1 }, { id: 1 }]
+	}, () => R.c('row'))
+	assert.throws(() => render(view, R), /unique keys/)
+	dispose(view)
+})
+
 test('For bulk-clears an exclusive fragment while disposing every item', async function () {
 	const { R, root, stats } = createInstrumentedTreeRenderer()
 	const entries = signal([])

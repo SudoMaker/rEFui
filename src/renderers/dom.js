@@ -54,8 +54,17 @@ function createDOMRenderer({
 	tagAliases = {},
 	propAliases = {},
 	onDirective,
+	layoutScheduling = 'microtask',
 	macros = {}
 } = {}) {
+	// Native documents expose their element registry even when the host has
+	// no global document. Only a layout-aware document owns this policy. Reads
+	// and presentation barriers are still resolved by its native layout engine.
+	const native = typeof doc.registerNativeElement === 'function'
+	if (native && 'layoutScheduling' in doc && doc.layoutScheduling !== layoutScheduling) {
+		doc.layoutScheduling = layoutScheduling
+	}
+
 	let eventPassiveSupported = false
 	let eventOnceSupported = false
 
@@ -278,7 +287,7 @@ function createDOMRenderer({
 			}
 		}
 
-		return function(node, val) {
+		function assign(node, val) {
 			if (val === undefined || val === null) return
 			if (isSignal(val)) {
 				val.connect(function() {
@@ -288,6 +297,19 @@ function createDOMRenderer({
 				node[prop] = val
 			}
 		}
+
+		// Inspect the actual native prototype once at binding time, after alias
+		// and directive dispatch. Never invoke an SDK getter for validation.
+		// Explicit prop: bindings can intentionally attach application metadata.
+		if (!isProduction && native && prefix !== 'prop') {
+			return function(node, val) {
+				if (val !== undefined && val !== null && !(prop in node)) {
+					console.warn(`Unknown native property "${prop}" on <${node.localName}>`)
+				}
+				assign(node, val)
+			}
+		}
+		return assign
 	})
 
 	function setProps(node, props) {

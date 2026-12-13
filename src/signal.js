@@ -186,17 +186,26 @@ function isPure(cb) {
 	return !!cb._pure
 }
 
+// Caller-provided disposer arrays keep their existing slot semantics.
+const privateDisposerStores = new WeakSet()
+const disposerStack = []
+
 function disposeStore(disposers, batch = true) {
 	if (!disposers) return
 	const count = disposers.length
 	let errors
-	for (let i = 0; i < count; i++) {
-		try {
-			disposers[i](batch)
-		} catch (error) {
-			if (errors) errors.push(error)
-			else errors = [error]
+	disposerStack.push(disposers)
+	try {
+		for (let i = 0; i < count; i++) {
+			try {
+				disposers[i](batch)
+			} catch (error) {
+				if (errors) errors.push(error)
+				else errors = [error]
+			}
 		}
+	} finally {
+		disposerStack.pop()
 	}
 	throwErrors(errors, 'Multiple disposers failed')
 }
@@ -205,8 +214,24 @@ function getCurrentDisposers() {
 	const owner = currentScope
 	if (!owner
 		|| (owner.flags & (SCOPE_ACTIVE | SCOPE_VALID)) !== (SCOPE_ACTIVE | SCOPE_VALID)) return
-	if (!owner.disposers) owner.disposers = []
+	if (!owner.disposers) {
+		owner.disposers = []
+		privateDisposerStores.add(owner.disposers)
+	}
 	return owner.disposers
+}
+
+/** Retire a child without retaining trailing no-op slots in a live owner. */
+function retireOwnerDisposer(store, disposer) {
+	const pos = store.indexOf(disposer)
+	if (pos === -1) return
+	store[pos] = nop
+	// Active walks use a snapshot length. Shrinking during callbacks could
+	// move a late registration into that snapshot, so never trim there.
+	if (pos !== store.length - 1 || !privateDisposerStores.has(store) || disposerStack.includes(store)) return
+	let end = pos
+	while (end && store[end - 1] === nop) end--
+	store.length = end
 }
 
 function terminateFailedScope(scope, error) {
@@ -368,8 +393,7 @@ class EffectScope {
 		} finally {
 			if (owner && !wasUntracked) owner.flags &= ~SCOPE_UNTRACKED
 			if (ownerDisposers && !batch) {
-				const ownerPosition = ownerDisposers.indexOf(this.destroy)
-				if (ownerPosition !== -1) ownerDisposers[ownerPosition] = nop
+				retireOwnerDisposer(ownerDisposers, this.destroy)
 			}
 			if (ownerDisposers) this.ownerDisposers = null
 		}

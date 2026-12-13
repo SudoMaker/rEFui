@@ -49,6 +49,8 @@ export interface DOMRendererOptions<
 > {
 	rendererID?: string | symbol
 	doc?: Doc
+	/** Document-wide layout policy for native hosts that support scheduling. */
+	layoutScheduling?: 'microtask' | 'sync'
 	namespaces?: Record<string, string>
 	tagNamespaceMap?: Record<string, string>
 	tagAliases?: Record<string, string>

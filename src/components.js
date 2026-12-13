@@ -263,10 +263,84 @@ function Fn({ name = 'Fn', ctx, catch: catchErr }, handler, handleErr) {
 }
 markStatic(Fn)
 
-function For({ name = 'For', entries, track, indexed, expose }, itemTemplate) {
+function finishIndexedChunks(oldKeys, target, cursor, R, fragment, getItemNode, previousRecords) {
+	const size = oldKeys.length
+	const positions = previousRecords
+	const next = new Uint32Array(size + 1)
+	const prev = new Uint32Array(size + 1)
+	const tree = new Uint32Array(size + 1)
+	for (let i = 0; i < size; i++) {
+		positions.set(oldKeys[i], i)
+		next[i] = i + 1
+		prev[i] = i ? i - 1 : size
+		tree[i + 1] = ((i + 1) & -(i + 1)) >>> 0
+	}
+	next[size] = 0
+	prev[size] = size - 1
+
+	function rank(end) {
+		let total = 0
+		for (let i = end; i; i -= (i & -i) >>> 0) total += tree[i]
+		return total
+	}
+	function unlink(i) {
+		next[prev[i]] = next[i]
+		prev[next[i]] = prev[i]
+		for (let n = i + 1; n <= size; n += (n & -n) >>> 0) tree[n]--
+	}
+
+	const front = [], back = []
+	let pending = size
+	while (cursor < target.length) {
+		front.length = back.length = 0
+		let scan = next[size]
+		let frontStart = -1
+		while (scan < size && cursor < target.length) {
+			const idx = positions.get(target[cursor])
+			if (idx < scan) break
+			if (idx > scan) {
+				if (frontStart >= 0) front.push(frontStart, cursor)
+				back.push(scan, rank(idx) - rank(scan))
+				frontStart = cursor
+			}
+			scan = next[idx]
+			unlink(idx)
+			pending--
+			cursor++
+		}
+		if (frontStart >= 0) front.push(frontStart, cursor)
+		back.push(scan, pending - rank(scan))
+
+		for (let i = 0; i < front.length; i += 2) {
+			const start = back[i], count = back[i + 1]
+			const nextStart = back[i + 2], nextCount = back[i + 3]
+			if (front[i + 1] - front[i] <= count) {
+				const anchor = getItemNode(oldKeys[start])
+				back[i + 2] = start
+				back[i + 3] = count + nextCount
+				for (let j = front[i]; j < front[i + 1]; j++) R.insertBefore(getItemNode(target[j]), anchor)
+			} else if (nextCount) {
+				const anchor = getItemNode(oldKeys[nextStart])
+				let keyIndex = start
+				for (let j = 0; j < count; j++, keyIndex = next[keyIndex]) R.insertBefore(getItemNode(oldKeys[keyIndex]), anchor)
+				back[i + 2] = start
+				back[i + 3] = count + nextCount
+			} else {
+				const moved = new Array(count)
+				let keyIndex = start
+				for (let j = 0; j < count; j++, keyIndex = next[keyIndex]) moved[j] = getItemNode(oldKeys[keyIndex])
+				R.appendNode(fragment, ...moved)
+			}
+		}
+	}
+}
+
+function For({ name = 'For', entries, track, indexed, reactive, expose }, itemTemplate) {
+	const keyed = track !== undefined && track !== null
+	if (reactive && !keyed) throw new TypeError('Reactive For items require a track key')
 	let currentData = []
 
-	let kv = track && new Map()
+	let kv = keyed && new Map()
 	let ks = indexed && new Map()
 	let nodeCache = new Map()
 	let disposers = new Map()
@@ -298,31 +372,43 @@ function For({ name = 'For', entries, track, indexed, expose }, itemTemplate) {
 		}
 	}
 
-	function _disposeMount(fragment) {
-		if (renderedFragment !== fragment) return
-		_clear(true)
-		if (kv) kv = new Map()
-		currentData = []
-		renderedFragment = null
-		renderedRenderer = null
-	}
-
-	function clear() {
+	function clearRows() {
 		if (!currentData.length) return
 		_clear(true)
 		if (kv) kv = new Map()
 		currentData = []
-		if (isSignal(entries) && entries.peek()?.length) entries.set([])
+	}
+
+	function _disposeMount(fragment) {
+		if (renderedFragment !== fragment) return
+		clearRows()
+		renderedFragment = null
+		renderedRenderer = null
 	}
 
 	if (expose) {
 		function getItem(itemKey) {
+			if (reactive) return kv.get(itemKey)?.peek()
 			return kv ? kv.get(itemKey) : itemKey
 		}
 		function remove(itemKey) {
-			const itemData = getItem(itemKey)
-			removeFromArr(peek(entries), itemData)
-			entries.trigger()
+			if (!isSignal(entries)) throw new TypeError('For.remove requires an entries signal')
+			const data = peek(entries)
+			if (!data?.length) return
+			const key = peek(track)
+			for (let i = 0; i < data.length; i++) {
+				const id = keyed ? data[i][key] : data[i]
+				if (id === itemKey || Object.is(id, itemKey)) {
+					data.splice(i, 1)
+					entries.trigger()
+					return
+				}
+			}
+		}
+		function clear() {
+			if (!isSignal(entries)) throw new TypeError('For.clear requires an entries signal')
+			clearRows()
+			if (entries.peek()?.length) entries.set([])
 		}
 
 		expose({
@@ -378,10 +464,41 @@ function For({ name = 'For', entries, track, indexed, expose }, itemTemplate) {
 			_capture(function () {
 				/* eslint-disable max-depth */
 				const data = read(entries)
-				if (!data || !data.length) return clear()
+				if (!data || !data.length) return clearRows()
 
 				let oldData = currentData
-				if (track) {
+				let previousRecords = null
+				let hasNewRows = false
+				if (reactive) {
+					const key = read(track)
+					let keys = oldData.length === data.length ? oldData : new Array(data.length)
+					for (let i = 0; i < data.length; i++) {
+						const id = data[i][key]
+						if (keys === oldData) {
+							if (id === oldData[i] || Object.is(id, oldData[i])) continue
+							keys = oldData.slice(0, i)
+						}
+						keys[i] = id
+					}
+					if (keys === oldData) {
+						for (let i = 0; i < keys.length; i++) kv.get(keys[i]).set(data[i])
+						return
+					}
+					const next = new Map()
+					for (let i = 0; i < keys.length; i++) {
+						const id = keys[i]
+						if (next.has(id)) throw new TypeError('Reactive For items require unique keys')
+						const retained = kv.get(id)
+						if (!retained) hasNewRows = true
+						next.set(id, retained || signal(data[i]))
+					}
+					const previous = previousRecords = kv
+					kv = next
+					currentData = keys
+					if (previous.size) {
+						for (let i = 0; i < keys.length; i++) previous.get(keys[i])?.set(data[i])
+					}
+				} else if (keyed) {
 					kv = new Map()
 					const key = read(track)
 					currentData = data.map(function (i) {
@@ -392,10 +509,22 @@ function For({ name = 'For', entries, track, indexed, expose }, itemTemplate) {
 				} else currentData = [...data]
 
 				let newData = null
+				let appendStart = 0
 
 				if (oldData.length) {
 					const currentDataLength = currentData.length
-					const obsoleteDataKeys = [...new Set([...currentData, ...oldData])].slice(currentDataLength)
+					let obsoleteDataKeys
+					if (previousRecords) {
+						obsoleteDataKeys = emptyArr
+						for (let i = 0; i < oldData.length; i++) {
+							const id = oldData[i]
+							if (kv.has(id)) continue
+							if (obsoleteDataKeys === emptyArr) obsoleteDataKeys = []
+							obsoleteDataKeys.push(id)
+						}
+					} else {
+						obsoleteDataKeys = [...new Set([...currentData, ...oldData])].slice(currentDataLength)
+					}
 
 					if (obsoleteDataKeys.length === oldData.length) {
 						_clear(true)
@@ -409,101 +538,167 @@ function For({ name = 'For', entries, track, indexed, expose }, itemTemplate) {
 							}
 						}
 
-						const newDataKeys = new Set(
-							[...new Set([...oldData, ...currentData])].slice(oldData.length)
-						)
-						const hasNewKeys = !!newDataKeys.size
-
-						let newDataCursor = 0
-
-						while (newDataCursor < currentDataLength) {
-							if (!oldData.length) {
-								if (newDataCursor) newData = currentData.slice(newDataCursor)
-								break
-							}
-
-							const frontSet = []
-							const backSet = []
-
-							let frontChunk = []
-							let backChunk = []
-
-							let prevChunk = frontChunk
-
-							let oldDataCursor = 0
-							let oldItemKey = oldData[0]
-
-							let newItemKey = currentData[newDataCursor]
-
-							const oldDataLength = oldData.length
-							while (oldDataCursor < oldDataLength) {
-								const isNewKey = hasNewKeys && newDataKeys.has(newItemKey)
-								if (isNewKey || oldItemKey === newItemKey) {
-									if (prevChunk !== frontChunk) {
-										backSet.push(backChunk)
-										backChunk = []
-										prevChunk = frontChunk
-									}
-
-									frontChunk.push(newItemKey)
-
-									if (isNewKey) {
-										R.insertBefore(getItemNode(newItemKey), getItemNode(oldItemKey))
+						if (previousRecords) {
+							let cursor = 0, passes = 0
+							let front, back
+							while (oldData.length && cursor < currentDataLength) {
+								let skipEnd = 0
+								let frontStart = -1, backStart = -1
+								if (front) front.length = back.length = 0
+								const oldLength = oldData.length
+								for (let oldCursor = 0; oldCursor < oldLength;) {
+									const oldKey = oldData[oldCursor]
+									const key = currentData[cursor]
+									const fresh = hasNewRows && cursor < currentDataLength && !previousRecords.has(key)
+									if (fresh || (cursor < currentDataLength && (oldKey === key || Object.is(oldKey, key)))) {
+										if (backStart !== -1) {
+											back.push(backStart, skipEnd)
+											backStart = -1
+											frontStart = cursor
+										}
+										if (fresh) R.insertBefore(getItemNode(key), getItemNode(oldKey))
+										else oldCursor++
+										cursor++
 									} else {
+										if (backStart === -1) {
+											if (!back) { front = []; back = [] }
+											if (frontStart !== -1) front.push(frontStart, cursor)
+											backStart = skipEnd
+										}
+										oldData[skipEnd++] = oldKey
+										oldCursor++
+									}
+								}
+								if (back) {
+									if (backStart === -1) {
+										if (frontStart !== -1) front.push(frontStart, cursor)
+										back.push(skipEnd, skipEnd)
+									} else back.push(backStart, skipEnd)
+
+									for (let i = 0; i < front.length; i += 2) {
+										const f0 = front[i], f1 = front[i + 1]
+										const b0 = back[i], b1 = back[i + 1]
+										if (f1 - f0 <= b1 - b0) {
+											const anchor = getItemNode(oldData[b0])
+											back[i + 2] = b0
+											for (let j = f0; j < f1; j++) R.insertBefore(getItemNode(currentData[j]), anchor)
+										} else if (back[i + 3] > b1) {
+											const anchor = getItemNode(oldData[b1])
+											for (let j = b0; j < b1; j++) R.insertBefore(getItemNode(oldData[j]), anchor)
+											back[i + 2] = b0
+										} else {
+											const moved = new Array(b1 - b0)
+											for (let j = b0; j < b1; j++) moved[j - b0] = getItemNode(oldData[j])
+											R.appendNode(fragment, ...moved)
+										}
+									}
+								}
+								oldData.length = skipEnd
+								if (!hasNewRows && ++passes === 3 && oldData.length >= 64) {
+									finishIndexedChunks(oldData, currentData, cursor, R, fragment, getItemNode, previousRecords)
+									cursor = currentDataLength
+								}
+							}
+							if (cursor < currentDataLength) {
+								newData = currentData
+								appendStart = cursor
+							}
+						} else {
+							const newDataKeys = new Set(
+								[...new Set([...oldData, ...currentData])].slice(oldData.length)
+							)
+							const hasNewKeys = !!newDataKeys.size
+							let newDataCursor = 0
+
+							while (newDataCursor < currentDataLength) {
+								if (!oldData.length) {
+									if (newDataCursor) newData = currentData.slice(newDataCursor)
+									break
+								}
+
+								const frontSet = []
+								const backSet = []
+
+								let frontChunk = []
+								let backChunk = []
+
+								let prevChunk = frontChunk
+
+								let oldDataCursor = 0
+								let oldItemKey = oldData[0]
+
+								let newItemKey = currentData[newDataCursor]
+
+								const oldDataLength = oldData.length
+								while (oldDataCursor < oldDataLength) {
+									const isNewKey = hasNewKeys && newDataKeys.has(newItemKey)
+									if (isNewKey || oldItemKey === newItemKey || Object.is(oldItemKey, newItemKey)) {
+										if (prevChunk !== frontChunk) {
+											backSet.push(backChunk)
+											backChunk = []
+											prevChunk = frontChunk
+										}
+
+										frontChunk.push(newItemKey)
+
+										if (isNewKey) {
+											R.insertBefore(getItemNode(newItemKey), getItemNode(oldItemKey))
+										} else {
+											oldDataCursor += 1
+											oldItemKey = oldData[oldDataCursor]
+										}
+										newDataCursor += 1
+										newItemKey = currentData[newDataCursor]
+									} else {
+										if (prevChunk !== backChunk) {
+											frontSet.push(frontChunk)
+											frontChunk = []
+											prevChunk = backChunk
+										}
+										backChunk.push(oldItemKey)
 										oldDataCursor += 1
 										oldItemKey = oldData[oldDataCursor]
 									}
-									newDataCursor += 1
-									newItemKey = currentData[newDataCursor]
-								} else {
-									if (prevChunk !== backChunk) {
-										frontSet.push(frontChunk)
-										frontChunk = []
-										prevChunk = backChunk
-									}
-									backChunk.push(oldItemKey)
-									oldDataCursor += 1
-									oldItemKey = oldData[oldDataCursor]
 								}
-							}
 
-							if (prevChunk === frontChunk) {
-								frontSet.push(frontChunk)
-							}
-
-							backSet.push(backChunk)
-							frontSet.shift()
-
-							const frontSetLength = frontSet.length
-							for (let i = 0; i < frontSetLength; i++) {
-								const fChunk = frontSet[i]
-								const bChunk = backSet[i]
-
-								if (fChunk.length <= bChunk.length) {
-									const beforeAnchor = getItemNode(bChunk[0])
-									backSet[i + 1] = bChunk.concat(backSet[i + 1])
-									bChunk.length = 0
-
-									const fChunkLength = fChunk.length
-									for (let j = 0; j < fChunkLength; j++) {
-										R.insertBefore(getItemNode(fChunk[j]), beforeAnchor)
-									}
-								} else if (backSet[i + 1].length) {
-									const beforeAnchor = getItemNode(backSet[i + 1][0])
-
-									const bChunkLength = bChunk.length
-									for (let j = 0; j < bChunkLength; j++) {
-										R.insertBefore(getItemNode(bChunk[j]), beforeAnchor)
-									}
-
-									backSet[i + 1] = bChunk.concat(backSet[i + 1])
-									bChunk.length = 0
-								} else {
-									R.appendNode(fragment, ...bChunk.map(getItemNode))
+								if (prevChunk === frontChunk) {
+									frontSet.push(frontChunk)
 								}
-							}
 
-							oldData = [].concat(...backSet)
+								backSet.push(backChunk)
+								frontSet.shift()
+
+								const frontSetLength = frontSet.length
+								for (let i = 0; i < frontSetLength; i++) {
+									const fChunk = frontSet[i]
+									const bChunk = backSet[i]
+
+									if (fChunk.length <= bChunk.length) {
+										const beforeAnchor = getItemNode(bChunk[0])
+										backSet[i + 1] = bChunk.concat(backSet[i + 1])
+										bChunk.length = 0
+
+										const fChunkLength = fChunk.length
+										for (let j = 0; j < fChunkLength; j++) {
+											R.insertBefore(getItemNode(fChunk[j]), beforeAnchor)
+										}
+									} else if (backSet[i + 1].length) {
+										const beforeAnchor = getItemNode(backSet[i + 1][0])
+
+										const bChunkLength = bChunk.length
+										for (let j = 0; j < bChunkLength; j++) {
+											R.insertBefore(getItemNode(bChunk[j]), beforeAnchor)
+										}
+
+										backSet[i + 1] = bChunk.concat(backSet[i + 1])
+										bChunk.length = 0
+									} else {
+										R.appendNode(fragment, ...bChunk.map(getItemNode))
+									}
+								}
+
+								oldData = [].concat(...backSet)
+							}
 						}
 					}
 				} else {
@@ -511,10 +706,10 @@ function For({ name = 'For', entries, track, indexed, expose }, itemTemplate) {
 				}
 
 				if (newData) {
-					const newDataLength = newData.length
+					const newDataLength = newData.length - appendStart
 					const newNodes = new Array(newDataLength)
 					for (let i = 0; i < newDataLength; i++) {
-						newNodes[i] = getItemNode(newData[i])
+						newNodes[i] = getItemNode(newData[i + appendStart])
 					}
 					R.appendNode(fragment, ...newNodes)
 				}

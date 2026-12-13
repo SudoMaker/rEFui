@@ -1538,3 +1538,44 @@ test('onCondition settles signal-valued matches before later user effects', asyn
 	disposeWriter()
 	disposeReader()
 })
+
+test('private disposer compaction preserves active cleanup order and batch flags', function () {
+	const calls = []
+	let destroyLast
+	const parent = new EffectScope()
+	parent._call(function () {
+		onDispose(function (batch) { calls.push(['first', batch]); destroyLast() })
+		onDispose(function (batch) { calls.push(['middle', batch]) })
+		destroyLast = collectDisposers(function () {}, function (batch) { calls.push(['last', batch]) })
+	})
+	parent.destroy()
+	assert.deepEqual(calls, [['first', true], ['last', undefined], ['middle', true]])
+})
+
+test('repeated child disposal compacts only trailing slots of an internal store', function () {
+	const owner = new EffectScope()
+	const createChild = function () { return new EffectScope() }
+	const first = owner._call(createChild)
+	const last = owner._call(createChild)
+	const store = owner.disposers
+
+	first.destroy()
+	assert.equal(store.length, 2)
+	assert.equal(store[1], last.destroy)
+	last.destroy()
+	assert.equal(store.length, 0)
+
+	for (let i = 0; i < 128; i++) owner._call(createChild).destroy()
+	assert.equal(store.length, 0)
+	owner.destroy()
+})
+
+test('retiring a child preserves caller-provided disposer slots', function () {
+	const provided = []
+	const child = new EffectScope(null, false, provided)
+	assert.equal(provided[0], child.destroy)
+	child.destroy()
+	assert.equal(provided.length, 1)
+	assert.notEqual(provided[0], child.destroy)
+	assert.doesNotThrow(provided[0])
+})
