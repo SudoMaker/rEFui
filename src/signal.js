@@ -44,6 +44,7 @@ const SCOPE_SCHEDULED = 16
 const SCOPE_PENDING = 32
 const SCOPE_RUNNING = 64
 const SCOPE_UNTRACKED = 128
+const SCOPE_INLINE_BINDINGS = 256
 
 // Scheduler part
 
@@ -138,7 +139,10 @@ function flushQueues(errors) {
 function tickHandler(resolve) {
 	currentResolve = resolve
 }
+// null starts a fresh tick. false keeps an exposed tick unbatched.
+let pendingWrites
 function resetTick() {
+	pendingWrites = null
 	ticking = false
 	currentTick = new Promise(tickHandler).then(flushQueues)
 	void currentTick.then(resetTick, resetTick)
@@ -148,12 +152,36 @@ function _tick() {
 	return currentTick
 }
 function tick() {
+	// Once the promise escapes, callers may register reactions between any
+	// two writes, including through a previously saved reference.
+	pendingWrites = false
+	return requestTick()
+}
+function requestTick() {
 	if (!ticking) {
 		ticking = true
 		currentResolve()
 		currentTick = currentTick.finally(_tick)
 	}
 	return currentTick
+}
+// Keep the promise handlers out of the hot path for subsequent writes.
+function startWriteBatch(apply, node, value) {
+	const nodes = [node]
+	if (pendingWrites !== false) pendingWrites = { apply, nodes, value }
+	function flush() {
+		let errors
+		for (let i = 0; i < nodes.length; i++) {
+			try {
+				apply(nodes[i], value)
+			} catch (error) {
+				if (errors) errors.push(error)
+				else errors = [error]
+			}
+		}
+		throwErrors(errors, 'Multiple renderer writes failed')
+	}
+	requestTick().then(flush, flush)
 }
 function nextTick(cb, ...args) {
 	if (args.length) {
@@ -186,26 +214,41 @@ function isPure(cb) {
 	return !!cb._pure
 }
 
-// Caller-provided disposer arrays keep their existing slot semantics.
-const privateDisposerStores = new WeakSet()
-const disposerStack = []
+// Only live, internally allocated stores may compact their trailing slots.
+// Keep ownership on the array instead of maintaining a WeakSet per runtime.
+// Checking identity also keeps a copied array from inheriting ownership.
+const privateStore = Symbol()
 
-function disposeStore(disposers, batch = true) {
-	if (!disposers) return
-	const count = disposers.length
+function disposeStore(disposers, batch = true, bindings) {
+	if (!disposers && !bindings) return
+	const count = disposers?.length ?? 0
+	// The owner has detached this store. Revoke compaction before callbacks
+	// can retire siblings, so the snapshot stays valid even in nested cleanup.
+	const owned = disposers && disposers[privateStore] === disposers
+	if (owned) disposers[privateStore] = null
 	let errors
-	disposerStack.push(disposers)
-	try {
-		for (let i = 0; i < count; i++) {
-			try {
-				disposers[i](batch)
-			} catch (error) {
-				if (errors) errors.push(error)
-				else errors = [error]
-			}
+	if (bindings?.firstBinding) {
+		const first = bindings.firstBinding, second = bindings.secondBinding
+		bindings.firstBinding = bindings.secondBinding = null
+		try {
+			first.destroy(batch)
+		} catch (error) {
+			errors = [error]
 		}
-	} finally {
-		disposerStack.pop()
+		try {
+			second?.destroy(batch)
+		} catch (error) {
+			errors = appendErrors(errors, [error])
+		}
+	}
+	for (let i = 0; i < count; i++) {
+		try {
+			if (owned && typeof disposers[i] !== 'function') disposers[i].destroy(batch)
+			else disposers[i](batch)
+		} catch (error) {
+			if (errors) errors.push(error)
+			else errors = [error]
+		}
 	}
 	throwErrors(errors, 'Multiple disposers failed')
 }
@@ -216,9 +259,22 @@ function getCurrentDisposers() {
 		|| (owner.flags & (SCOPE_ACTIVE | SCOPE_VALID)) !== (SCOPE_ACTIVE | SCOPE_VALID)) return
 	if (!owner.disposers) {
 		owner.disposers = []
-		privateDisposerStores.add(owner.disposers)
+		owner.disposers[privateStore] = owner.disposers
 	}
 	return owner.disposers
+}
+
+// Private setup scopes can keep their first two renderer records directly.
+// Once a callback or a third record needs the ordered store, all later
+// registrations must follow it, even if some callbacks retire early.
+function inlineOwner() {
+	const owner = currentScope
+	if (owner && (owner.flags & SCOPE_INLINE_BINDINGS) && !owner.disposers && !owner.secondBinding) return owner
+}
+
+function retainBinding(owner, record) {
+	if (owner.firstBinding) owner.secondBinding = record
+	else owner.firstBinding = record
 }
 
 /** Retire a child without retaining trailing no-op slots in a live owner. */
@@ -226,10 +282,8 @@ function retireOwnerDisposer(store, disposer) {
 	const pos = store.indexOf(disposer)
 	if (pos === -1) return
 	store[pos] = nop
-	// Active walks use a snapshot length. Shrinking during callbacks could
-	// move a late registration into that snapshot, so never trim there.
 	const last = store.length - 1
-	if (pos < last - 1 || !privateDisposerStores.has(store) || disposerStack.includes(store)) return
+	if (pos < last - 1 || store[privateStore] !== store) return
 	let end = pos
 	while (end && store[end - 1] === nop) end--
 	if (pos === last - 1) store[end++] = store[last]
@@ -248,15 +302,10 @@ function terminateFailedScope(scope, error) {
 	return error
 }
 
-class EffectScope {
-	constructor(
-		effect,
-		cleanupResult = true,
-		ownerDisposers = getCurrentDisposers(),
-		sources = null,
-		cleanup,
-		disposers = null
-	) {
+// Internal owners can hold a scope directly. Only independently callable
+// disposers need a bound function pointing back to their scope.
+class Scope {
+	constructor(effect, cleanupResult, sources, cleanup, disposers = null) {
 		let flags = SCOPE_ACTIVE | (scopeValid() ? SCOPE_VALID : 0)
 		if (effect) {
 			flags |= (isPure(effect) ? SCOPE_PURE : 0)
@@ -266,11 +315,6 @@ class EffectScope {
 		this.flags = flags
 		this.disposers = disposers
 		if (sources) this.sources = sources
-		this.destroy = this._destroy.bind(this)
-		if ((flags & SCOPE_VALID) && ownerDisposers) {
-			this.ownerDisposers = ownerDisposers
-			ownerDisposers.push(this.destroy)
-		}
 	}
 
 	_cleanupEffect() {
@@ -301,12 +345,47 @@ class EffectScope {
 	}
 
 	_call(fn, ...args) {
+		return this._invoke(fn, args)
+	}
+
+	// A retained view owns setup and captures, but the enclosing selector
+	// must be notified of synchronous reads even after the view is replaced.
+	_trackSetup(fn, props) {
+		this.tracker = currentScope
+		try {
+			return this._invoke(fn, null, props)
+		} finally {
+			this.tracker = null
+		}
+	}
+
+	_invoke(fn, args, props) {
 		const prevScope = currentScope
 		currentScope = scopeValid(prevScope) ? this : prevScope
 		try {
-			return fn(...args)
+			if (args) return fn(...args)
+			return props === undefined ? fn() : fn(props)
 		} finally {
 			currentScope = prevScope
+		}
+	}
+
+	// Setup is either a zero-argument collector or a row with its props.
+	// Avoid building and spreading two argument arrays per mounted row.
+	_setup(fn, props) {
+		try {
+			return this._invoke(fn, null, props)
+		} catch (error) {
+			this.cleanup = null
+			try {
+				this.destroy()
+			} catch (cleanupError) {
+				throw new AggregateError(
+					[error, cleanupError],
+					'Failed to clean up a disposer scope after setup failed'
+				)
+			}
+			throw error
 		}
 	}
 
@@ -357,67 +436,126 @@ class EffectScope {
 		}
 	}
 
-	_destroy(batch) {
-		if (!(this.flags & SCOPE_ACTIVE)) return
+	destroy(batch) {
+		const flags = this.flags
+		if (!(flags & SCOPE_ACTIVE)) return
 		this.flags = 0
 		const ownerDisposers = this.ownerDisposers
-		const owner = currentScope
-		const wasUntracked = owner?.flags & SCOPE_UNTRACKED
-		if (owner && !wasUntracked) owner.flags |= SCOPE_UNTRACKED
+		const effect = this.effect
+		let trackedOwner
 		try {
-			if (!this.effect) {
-				const cleanup = this.cleanup
-				const disposers = this.disposers
-				if (cleanup) this.cleanup = null
-				this.disposers = null
-				let errors
-				try {
-					cleanup?.call(this, batch)
-				} catch (error) {
-					errors = [error]
-				}
-				try {
-					disposeStore(disposers)
-				} catch (error) {
-					const cleanupErrors = error instanceof AggregateError ? error.errors : [error]
-					errors = appendErrors(errors, cleanupErrors)
-				}
-				throwErrors(errors, 'Multiple scope cleanups failed')
+			// _cleanupEffect suppresses tracking for its callbacks. Bindings
+			// without children or callbacks only need the release below.
+			if (effect) {
+				if (this.disposers || this.dispose) this._cleanupEffect()
 				return
 			}
+			if (currentScope && !(currentScope.flags & SCOPE_UNTRACKED)) {
+				trackedOwner = currentScope
+				trackedOwner.flags |= SCOPE_UNTRACKED
+			}
+			const cleanup = this.cleanup
+			const disposers = this.disposers
+			if (cleanup) this.cleanup = null
+			this.disposers = null
+			let errors
 			try {
-				if (this.disposers || this.dispose) this._cleanupEffect()
-			} finally {
+				cleanup?.call(this, batch)
+			} catch (error) {
+				errors = [error]
+			}
+			try {
+				disposeStore(disposers, true, flags & SCOPE_INLINE_BINDINGS ? this : null)
+			} catch (error) {
+				const cleanupErrors = error instanceof AggregateError ? error.errors : [error]
+				errors = appendErrors(errors, cleanupErrors)
+			}
+			if (errors) throwErrors(errors, 'Multiple scope cleanups failed')
+		} finally {
+			if (effect) {
 				this.effect = null
 				if (this.sources) this.sources = null
-				this.disposers = null
-			}
-		} finally {
-			if (owner && !wasUntracked) owner.flags &= ~SCOPE_UNTRACKED
+				if (this._target) this._target = null
+			} else if (trackedOwner) trackedOwner.flags &= ~SCOPE_UNTRACKED
 			if (ownerDisposers && !batch) {
-				retireOwnerDisposer(ownerDisposers, this.destroy)
+				retireOwnerDisposer(ownerDisposers, this instanceof EffectScope ? this.destroy : this)
 			}
 			if (ownerDisposers) this.ownerDisposers = null
 		}
 	}
 }
 
+class EffectScope extends Scope {
+	constructor(
+		effect,
+		cleanupResult = true,
+		ownerDisposers = getCurrentDisposers(),
+		sources = null,
+		cleanup,
+		disposers = null
+	) {
+		super(effect, cleanupResult, sources, cleanup, disposers)
+		this.destroy = super.destroy.bind(this)
+		if ((this.flags & SCOPE_VALID) && ownerDisposers) {
+			this.ownerDisposers = ownerDisposers
+			ownerDisposers.push(this.destroy)
+		}
+	}
+
+	// Consecutive writes with the same callback and value can share a
+	// reaction. Keep every target in order, including repeated targets.
+	static _write(apply, node, value) {
+		if (pendingWrites && pendingWrites.apply === apply && pendingWrites.value === value) {
+			pendingWrites.nodes.push(node)
+			return
+		}
+		startWriteBatch(apply, node, value)
+	}
+
+	static _owned(cleanup) {
+		const scope = new Scope(null, false, null, cleanup)
+		if (scope.flags & SCOPE_VALID) scope.flags |= SCOPE_INLINE_BINDINGS
+		return scope
+	}
+
+	// Internal owners can release a record directly. Caller-provided stores
+	// still need independently callable, single-use disposers.
+	static _retain(record, store) {
+		if (store === undefined) {
+			const owner = inlineOwner()
+			if (owner) return retainBinding(owner, record)
+			store = getCurrentDisposers()
+		}
+		if (!store) return
+		if (store[privateStore] === store) store.push(record)
+		else _onDispose(record.destroy.bind(record), store)
+	}
+
+	// A renderer can reuse the same effect across nodes. It reads the
+	// explicit source and target from its scope when scheduled.
+	static _bind(source, target, effect) {
+		const owner = inlineOwner()
+		const store = !owner && getCurrentDisposers()
+		let scope
+		if (store && store[privateStore] !== store) {
+			scope = new EffectScope(effect, false, store, source)
+		} else {
+			scope = new Scope(effect, false, source)
+			if (owner) retainBinding(owner, scope)
+			else if (store) {
+				scope.ownerDisposers = store
+				store.push(scope)
+			}
+		}
+		scope.flags |= SCOPE_UNTRACKED
+		scope._target = target
+		scope.run()
+	}
+}
+
 function collectDisposers(fn, cleanup, disposers = [], ownerDisposers = getCurrentDisposers()) {
 	const scope = new EffectScope(null, false, ownerDisposers, null, cleanup, disposers)
-	try {
-		scope._call(fn)
-	} catch (error) {
-		scope.cleanup = null
-		try {
-			scope.destroy()
-		} catch (cleanupError) {
-			throw new AggregateError(
-				[error, cleanupError],
-				'Failed to clean up a disposer scope after setup failed'
-			)
-		}
-		throw error
-	}
+	scope._setup(fn)
 	return scope.destroy
 }
 
@@ -501,8 +639,9 @@ function subscribeSignal(sig, scope) {
 }
 
 function trackSignal(sig) {
-	if (currentScope?.effect && !(currentScope.flags & SCOPE_UNTRACKED)) {
-		subscribeSignal(sig, currentScope)
+	if (currentScope && !(currentScope.flags & SCOPE_UNTRACKED)) {
+		if (currentScope.effect) subscribeSignal(sig, currentScope)
+		else if (currentScope.tracker) subscribeSignal(sig, currentScope.tracker)
 	}
 }
 
@@ -515,7 +654,7 @@ function triggerSignal(sig) {
 			for (const scope of effects) scheduleEffect(scope)
 		} else scheduleEffect(effects)
 	}
-	tick()
+	requestTick()
 }
 
 function signalConnected(sig) {
@@ -555,12 +694,7 @@ const Signal = class {
 			throw new Error('Signal must not be extended!')
 		}
 
-		Object.defineProperty(this, SIGNAL_STATE, {
-			value: [value, compute, null],
-			enumerable: false,
-			configurable: false,
-			writable: false
-		})
+		Object.defineProperty(this, SIGNAL_STATE, { value: [value, compute, null] })
 
 		if (compute) {
 			this[SIGNAL_STATE][SIGNAL_SCOPE] = createEffectScope(
@@ -942,10 +1076,11 @@ function tpl(raw, ...exprs) {
 
 function dummyDeferrer(cb) {
 	let cancelled = false
-	nextTick(function() {
+	function run() {
 		if (cancelled) return
 		cb()
-	})
+	}
+	tick().then(run, run)
 
 	return function() {
 		cancelled = true
@@ -955,131 +1090,119 @@ function createDefer(deferrer = dummyDeferrer) {
 	return function(fn, onAbort) {
 		const deferredSignal = signal()
 		const commit = Signal.prototype.set.bind(deferredSignal)
-
-		let dispose = null
-		let cleanup = null
-		function callback() {
-			if (!dispose) return
-			cleanup = fn(commit)
-		}
-
-		let run = function() {
-			callback()
-			run = function() {
-				if (!dispose) return
-				cleanup?.()
-				cleanup = deferrer(callback)
-			}
-		}
-
-		const frozenWatch = freeze(watch)
-		dispose = deferrer(function() {
-			if (!dispose) return
-			dispose = frozenWatch(function() {
-				run()
-			})
-		})
+		let cleanup
+		let run
 
 		function handleAbort() {
-			if (cleanup) {
-				cleanup()
-				cleanup = null
-			}
+			const cancel = cleanup
+			cleanup = null
+			cancel?.()
 		}
 
-		onDispose(function() {
-			handleAbort()
-			if (dispose) {
-				dispose()
-				dispose = null
-			}
+		useEffect(function() {
+			// The deferrer runs outside the effect. Restore its scope on every
+			// invocation for dependency collection and child ownership.
+			run ??= freeze(function() {
+				if (!scopeValid()) return
+				cleanup = null
+				try {
+					cleanup = fn(commit)
+				} catch (error) {
+					throw terminateFailedScope(currentScope, error)
+				}
+				if (!scopeValid()) handleAbort()
+			})
+			cleanup = deferrer(run)
+			return handleAbort
 		})
-
 		onAbort?.(handleAbort)
-
 		return deferredSignal
 	}
 }
 const deferred = createDefer()
 
 function createSchedule(deferrer, onAbort) {
-	const _deferred = createDefer(deferrer)
+	const defer = createDefer(deferrer)
 	const [onFlush, triggerFlush] = useAction()
 
 	let pending = 0
 	let cancelFlush = null
 
-	function _flush() {
-		if (cancelFlush) {
-			cancelFlush = null
-			triggerFlush()
-		}
+	function flush() {
+		if (!cancelFlush) return
+		cancelFlush = null
+		if (!pending) triggerFlush()
 	}
 
-	const flush = nextTick.bind(null, _flush)
-
 	function scheduleFlush() {
-		pending = Math.max(0, pending - 1)
 		if (!pending && !cancelFlush) {
-			cancelFlush = deferrer(flush)
+			cancelFlush = deferrer(function() {
+				tick().then(flush, flush)
+			})
 		}
 	}
 
 	function scheduled(fn) {
-		let _commit = null
-		let _val = null
-		let _valChanged = false
-
-		const wrappedFn = (function() {
-			if (isSignal(fn)) {
-				_valChanged = true
-				return function(commit) {
-					pending += 1
-					_commit = commit
-					const newVal = fn.value
-					if (_val !== newVal) {
-						_valChanged = true
-						_val = newVal
-					}
-					nextTick(scheduleFlush)
-					return scheduleFlush
-				}
-			} else {
-				let _cleanup = null
-				function wrappedCommit(val) {
-					if (_val === val) {
-						return
-					}
-					_valChanged = true
-					_val = val
-					scheduleFlush()
-				}
-				function wrappedCleanup() {
-					_cleanup?.()
-					scheduleFlush()
-				}
-				return function(commit) {
-					pending += 1
-					_commit = commit
-					_cleanup = fn(wrappedCommit)
-					return wrappedCleanup
-				}
-			}
-		})()
-
-		onAbort?.(function() {
-			_commit = null
-		})
+		let publish = null
+		let value
 
 		onFlush(function() {
-			if (_valChanged && _commit) {
-				_commit(_val)
-				_commit = null
-				_valChanged = false
+			if (publish) {
+				publish(value)
+				publish = null
 			}
 		})
 
-		return _deferred(wrappedFn, onAbort)
+		function discard() {
+			publish = null
+		}
+
+		if (isSignal(fn) || typeof fn !== 'function') {
+			return defer(function(commit) {
+				value = read(fn)
+				publish = commit
+				scheduleFlush()
+				return discard
+			}, onAbort)
+		}
+
+		return defer(function(commit) {
+			// Completion belongs to this invocation, independently of whether
+			// its value changed or the handler commits more than once.
+			let waiting = true
+			let active = true
+			let cleanup
+			pending++
+
+			function stage(val) {
+				if (!active) return
+				value = val
+				publish = commit
+				if (waiting) {
+					waiting = false
+					pending--
+				}
+				scheduleFlush()
+			}
+
+			function cancel() {
+				active = false
+				discard()
+				if (waiting) {
+					pending--
+					scheduleFlush()
+				}
+				cleanup?.()
+			}
+
+			try {
+				cleanup = fn(stage)
+			} catch (error) {
+				cancel()
+				throw error
+			}
+			return cancel
+		}, onAbort)
 	}
 
 	onAbort?.(function() {
@@ -1197,78 +1320,83 @@ function makeReactive(obj) {
 
 function onCondition(sig, compute) {
 	let currentVal = null
-	let conditionMap = new Map()
+	let groups
 	let conditionValMap = new Map()
 
-	function getMatchSet(conditionVal) {
-		let matchSet = conditionMap.get(conditionVal)
-		if (!matchSet) {
-			matchSet = []
-			conditionMap.set(conditionVal, matchSet)
+	// A fixed condition is already indexed by value. Only signal-valued
+	// conditions can share that value under a different key.
+	function joinGroup(entry) {
+		const value = entry.currentCondition
+		groups ??= new Map()
+		let group = groups.get(value)
+		if (!group) {
+			const fixed = conditionValMap.get(value)
+			group = fixed ? [fixed.matchSig] : []
+			groups.set(value, group)
 		}
-		return matchSet
+		group.push(entry.matchSig)
 	}
 
-	function removeEntry(key, entry) {
-		if (conditionValMap.get(key) !== entry) {
-			return
+	function leaveGroup(entry) {
+		const group = groups?.get(entry.currentCondition)
+		if (!group) return
+		removeFromArr(group, entry.matchSig)
+		if (!group.length || (group.length === 1 && group[0] === conditionValMap.get(entry.currentCondition)?.matchSig)) {
+			groups.delete(entry.currentCondition)
 		}
-		conditionValMap.delete(key)
-		removeFromArr(entry.matchSet, entry.matchSig)
-		if (!entry.matchSet.length) {
-			conditionMap.delete(entry.currentCondition)
-		}
-		entry.dispose()
 	}
 
-	function retainEntry(key, entry) {
-		const owner = currentScope
-		if (!owner
-			|| (owner.flags & (SCOPE_ACTIVE | SCOPE_VALID)) !== (SCOPE_ACTIVE | SCOPE_VALID)) {
-			entry.persistent = true
-			return
+	function notify(value, selected) {
+		const group = groups?.get(value)
+		if (group) {
+			const size = group.length
+			for (let i = 0; i < size; i++) group[i].value = selected
+		} else {
+			const entry = conditionValMap.get(value)
+			if (entry) entry.matchSig.value = selected
 		}
+	}
 
-		entry.refs += 1
-		onDispose(function () {
-			entry.refs -= 1
-			if (!entry.refs && !entry.persistent) {
-				removeEntry(key, entry)
+	function releaseMatch() {
+		this.refs -= 1
+		if (this.refs || this.persistent || conditionValMap.get(this.key) !== this) return
+		conditionValMap.delete(this.key)
+		if (groups) leaveGroup(this)
+		this.dispose?.()
+	}
+
+	// Keep the captured entry out of the common fixed-key path.
+	function initReactive(entry, dynamic) {
+		return collectDisposers(function () {
+			entry.matchSig = signal(entry.currentCondition === currentVal, compute)
+			if (dynamic) {
+				entry.key.connect(pure(function () {
+					leaveGroup(entry)
+					entry.currentCondition = peek(entry.key)
+					joinGroup(entry)
+					entry.matchSig.value = entry.currentCondition === currentVal
+				}), false)
 			}
 		})
 	}
 
-	function createEntry(key, condition, currentCondition) {
+	function createEntry(condition, currentCondition, dynamic) {
 		const entry = {
+			key: condition,
 			currentCondition,
+			destroy: releaseMatch,
 			dispose: null,
-			matchSet: getMatchSet(currentCondition),
 			matchSig: null,
 			persistent: false,
 			refs: 0
 		}
 
-		entry.dispose = untrack(function () {
-			return collectDisposers(function () {
-				entry.matchSig = signal(currentCondition === currentVal, compute)
-				if (isSignal(condition)) {
-					condition.connect(pure(function () {
-						removeFromArr(entry.matchSet, entry.matchSig)
-						if (!entry.matchSet.length) {
-							conditionMap.delete(entry.currentCondition)
-						}
+		if (!compute && !dynamic) entry.matchSig = signal(currentCondition === currentVal)
+		else entry.dispose = untrack(initReactive, entry, dynamic)
 
-						entry.currentCondition = peek(condition)
-						entry.matchSet = getMatchSet(entry.currentCondition)
-						entry.matchSet.push(entry.matchSig)
-						entry.matchSig.value = entry.currentCondition === currentVal
-					}), false)
-				}
-			})
-		})
-
-		entry.matchSet.push(entry.matchSig)
-		conditionValMap.set(key, entry)
+		if (dynamic) joinGroup(entry)
+		else groups?.get(currentCondition)?.push(entry.matchSig)
+		conditionValMap.set(condition, entry)
 		return entry
 	}
 
@@ -1276,19 +1404,11 @@ function onCondition(sig, compute) {
 		pure(function() {
 			const newVal = peek(sig)
 			if (currentVal !== newVal) {
-				const prevMatchSet = conditionMap.get(currentVal)
-				const newMatchSet = conditionMap.get(newVal)
-
+				const previous = currentVal
 				currentVal = newVal
-
-				if (prevMatchSet) {
-					const size = prevMatchSet.length
-					for (let i = 0; i < size; i++) prevMatchSet[i].value = false
-				}
-				if (newMatchSet) {
-					const size = newMatchSet.length
-					for (let i = 0; i < size; i++) newMatchSet[i].value = true
-				}
+				notify(previous, false)
+				// Map matches NaN to itself, unlike the initial === comparison.
+				if (!Number.isNaN(newVal)) notify(newVal, true)
 			}
 		})
 	)
@@ -1297,19 +1417,24 @@ function onCondition(sig, compute) {
 	if (owner && scopeValid(owner)) {
 		onDispose(function() {
 			for (const entry of conditionValMap.values()) {
-				entry.dispose()
+				entry.dispose?.()
 			}
-			conditionMap = new Map()
+			groups = null
 			conditionValMap = new Map()
 		})
 	}
 
 	function match(condition) {
-		const conditionIsSignal = isSignal(condition)
-		const currentCondition = peek(condition)
-		const key = conditionIsSignal ? condition : currentCondition
-		const entry = conditionValMap.get(key) || createEntry(key, condition, currentCondition)
-		retainEntry(key, entry)
+		let entry = conditionValMap.get(condition)
+		if (!entry) {
+			const dynamic = isSignal(condition)
+			entry = createEntry(condition, dynamic ? peek(condition) : condition, dynamic)
+		}
+		const store = getCurrentDisposers()
+		if (store) {
+			entry.refs += 1
+			EffectScope._retain(entry, store)
+		} else entry.persistent = true
 		return entry.matchSig
 	}
 

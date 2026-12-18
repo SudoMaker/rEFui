@@ -22,6 +22,7 @@ import { isSignal } from 'refui/signal'
 import { render, createComponent, Async } from 'refui/components'
 import { removeFromArr, isThenable, isPrimitive, isStatic, nullRefObject } from 'refui/utils'
 import { isProduction } from 'refui/constants'
+import { PrivateTarget } from './private-slot.js'
 
 const Fragment = '<>'
 
@@ -33,11 +34,8 @@ const createAsync = function(future) {
 	return createComponent(Async, { future }, dummyFutureHandler)
 }
 
-function createRenderer(nodeOps, rendererID) {
+function fragmentOperations(nodeOps) {
 	const {
-		isNode,
-		createNode,
-		createTextNode,
 		createAnchor,
 		createFragment: createFragmentRaw,
 		getParent: getParentRaw,
@@ -45,15 +43,74 @@ function createRenderer(nodeOps, rendererID) {
 		appendNode: appendNodeRaw,
 		insertBefore: insertBeforeRaw,
 		clearChildren: clearChildrenRaw,
-		setProps,
 	} = nodeOps
-	const nativeParentage = typeof getParentRaw === 'function'
 
+	// Some hosts retain a fragment as one movable node. They already own
+	// the complete tree, including parent links and nested group order.
+	if (nodeOps.groupedFragments) {
+		const groups = new WeakSet()
+		return {
+			createFragment(name) {
+				const group = createFragmentRaw(name)
+				groups.add(group)
+				return group
+			},
+			isFragment(node) { return groups.has(node) },
+			expandFragment(node) { return [node] },
+			clearFragment(node) {
+				return !!clearChildrenRaw && groups.has(node) && clearChildrenRaw(node)
+			},
+			appendNodes(parent, nodes) { appendNodeRaw(parent, ...nodes) },
+			appendNode: appendNodeRaw,
+			insertBefore: insertBeforeRaw,
+			removeNode: removeNodeRaw
+		}
+	}
+
+	const nativeParentage = typeof getParentRaw === 'function'
 	const fragmentMap = new WeakMap()
-	const parentMap = new WeakMap()
+	// Each renderer owns a distinct private name. The same wrapper can
+	// participate in two logical trees without sharing either link.
+	let sealedParents
+	class ParentLink extends PrivateTarget {
+		#parent
+
+		constructor(node, parent) {
+			super(node)
+			this.#parent = parent
+		}
+
+		static get(node) {
+			return #parent in node ? node.#parent : sealedParents?.get(node)
+		}
+
+		// Return the previous owner so a move can update both child lists.
+		static set(node, parent) {
+			if (#parent in node) {
+				const previous = node.#parent
+				node.#parent = parent
+				return previous
+			}
+			try {
+				new ParentLink(node, parent)
+			} catch (error) {
+				// Some engines reject field installation on sealed objects.
+				if (!(error instanceof TypeError)) throw error
+				const links = sealedParents ??= new WeakMap()
+				const previous = links.get(node)
+				links.set(node, parent)
+				return previous
+			}
+		}
+
+		static clear(node) {
+			if (#parent in node) node.#parent = null
+			else if (sealedParents?.has(node)) sealedParents.set(node, null)
+		}
+	}
 	const getParent = nativeParentage
-		? function (node) { return parentMap.get(node) || getParentRaw(node) }
-		: function (node) { return parentMap.get(node) }
+		? function (node) { return ParentLink.get(node) || getParentRaw(node) }
+		: ParentLink.get
 
 	function isFragment(i) {
 		return i && fragmentMap.has(i)
@@ -64,8 +121,11 @@ function createRenderer(nodeOps, rendererID) {
 		const anchorStart = createAnchor(isProduction ? '' : ((name === undefined || name === null) ? null : `<${name}>`))
 		const anchorEnd = createAnchor(isProduction ? '' : ((name === undefined || name === null) ? null : `</${name}>`))
 		appendNodeRaw(fragment, anchorStart, anchorEnd)
-		parentMap.set(anchorStart, fragment)
-		parentMap.set(anchorEnd, fragment)
+		// A fragment keeps its private slot even while detached. An unmarked
+		// node therefore needs neither expansion nor logical unlinking.
+		ParentLink.set(fragment, null)
+		ParentLink.set(anchorStart, fragment)
+		ParentLink.set(anchorEnd, fragment)
 		fragmentMap.set(fragment, [anchorStart, [], anchorEnd, {
 			connected: false,
 			hasFragmentChildren: false
@@ -115,7 +175,7 @@ function createRenderer(nodeOps, rendererID) {
 			return false
 		}
 
-		const parent = parentMap.get(node)
+		const parent = ParentLink.get(node)
 		if (!parent || isFragment(parent)) {
 			return false
 		}
@@ -129,12 +189,12 @@ function createRenderer(nodeOps, rendererID) {
 		if (flags.hasFragmentChildren) {
 			for (let i = 0; i < childCount; i++) {
 				const child = children[i]
-				parentMap.delete(child)
+				ParentLink.clear(child)
 				if (isFragment(child)) disconnectClearedFragment(child)
 			}
 			flags.hasFragmentChildren = false
 		} else {
-			for (let i = 0; i < childCount; i++) parentMap.delete(children[i])
+			for (let i = 0; i < childCount; i++) ParentLink.clear(children[i])
 		}
 		children.length = 0
 		appendNodeRaw(parent, anchorStart, anchorEnd)
@@ -151,7 +211,7 @@ function createRenderer(nodeOps, rendererID) {
 			removeFromArr(children, node)
 		}
 
-		parentMap.delete(node)
+		ParentLink.clear(node)
 
 		if (isFragment(node)) {
 			const frag = fragmentMap.get(node)
@@ -167,13 +227,11 @@ function createRenderer(nodeOps, rendererID) {
 		}
 	}
 
-	function unlinkMappedNode(node) {
-		const parent = parentMap.get(node)
-		if (isFragment(parent)) {
-			const [, children] = fragmentMap.get(parent)
-			removeFromArr(children, node)
-		}
-		parentMap.delete(node)
+	function unlinkMappedNode(node, parent, nodeIsFragment) {
+		if (nodeIsFragment) return removeNode(node)
+		// Only a fragment owns an ordinary host node logically.
+		removeFromArr(fragmentMap.get(parent)[1], node)
+		ParentLink.clear(node)
 	}
 
 	function appendNodes(parent, nodes) {
@@ -182,14 +240,16 @@ function createRenderer(nodeOps, rendererID) {
 			let flattened = null
 			for (let i = 0; i < nodeCount; i++) {
 				const node = nodes[i]
-				const nodeIsFragment = isFragment(node)
-				if (!nativeParentage) {
-					removeNode(node)
-				} else if (parentMap.has(node)) {
-					if (nodeIsFragment) removeNode(node)
-					else unlinkMappedNode(node)
+				const previous = nativeParentage && ParentLink.get(node)
+				// Undefined means never linked. Detached fragments keep null.
+				if (previous === undefined) {
+					if (flattened) flattened.push(node)
+					continue
 				}
-				if (!nativeParentage || nodeIsFragment) parentMap.set(node, parent)
+				const nodeIsFragment = isFragment(node)
+				if (!nativeParentage) removeNode(node)
+				else if (previous) unlinkMappedNode(node, previous, nodeIsFragment)
+				if (!nativeParentage || nodeIsFragment) ParentLink.set(node, parent)
 
 				if (nodeIsFragment) {
 					const expanded = expandFragment(node)
@@ -204,20 +264,25 @@ function createRenderer(nodeOps, rendererID) {
 				}
 			}
 			const rawNodes = flattened || nodes
-			rawNodes.unshift(parent)
-			appendNodeRaw.apply(null, rawNodes)
+			if (rawNodes.length === 1) appendNodeRaw(parent, rawNodes[0])
+			else appendNodeRaw(parent, ...rawNodes)
 		} else {
 			const [, children, anchorEnd, flags] = fragmentMap.get(parent)
+			// Only the physical insertion target can be shared. Link and insert
+			// each child in order, including when a host callback reenters us.
+			const insert = nodeCount > 1 && insertBeforeRaw.forBatch
+				? insertBeforeRaw.forBatch(anchorEnd)
+				: insertBeforeRaw
 			for (let i = 0; i < nodeCount; i++) {
 				const node = nodes[i]
 				const nodeIsFragment = isFragment(node)
-				if (!nativeParentage) {
-					removeNode(node)
-				} else if (parentMap.has(node)) {
-					if (nodeIsFragment) removeNode(node)
-					else unlinkMappedNode(node)
+				if (nativeParentage && !nodeIsFragment) {
+					const previous = ParentLink.set(node, parent)
+					if (previous) removeFromArr(fragmentMap.get(previous)[1], node)
+				} else {
+					if (!nativeParentage || ParentLink.get(node)) removeNode(node)
+					ParentLink.set(node, parent)
 				}
-				parentMap.set(node, parent)
 				children.push(node)
 
 				if (nodeIsFragment) {
@@ -225,10 +290,10 @@ function createRenderer(nodeOps, rendererID) {
 					const expanded = expandFragment(node)
 					const expandedLength = expanded.length
 					for (let j = 0; j < expandedLength; j++) {
-						insertBeforeRaw(expanded[j], anchorEnd)
+						insert(expanded[j], anchorEnd)
 					}
 				} else {
-					insertBeforeRaw(node, anchorEnd)
+					insert(node, anchorEnd)
 				}
 			}
 			return
@@ -240,18 +305,19 @@ function createRenderer(nodeOps, rendererID) {
 	}
 
 	function insertBefore(node, ref) {
+		if (node === ref) return
 		const nodeIsFragment = isFragment(node)
 		if (!nativeParentage) {
 			removeNode(node)
-		} else if (parentMap.has(node)) {
-			if (nodeIsFragment) removeNode(node)
-			else unlinkMappedNode(node)
+		} else {
+			const previous = ParentLink.get(node)
+			if (previous) unlinkMappedNode(node, previous, nodeIsFragment)
 		}
 
 		const parent = getParent(ref)
 
 		if (isFragment(parent)) {
-			parentMap.set(node, parent)
+			ParentLink.set(node, parent)
 			const [, children, anchorEnd, flags] = fragmentMap.get(parent)
 			if (anchorEnd === ref) {
 				children.push(node)
@@ -261,7 +327,7 @@ function createRenderer(nodeOps, rendererID) {
 			}
 			if (nodeIsFragment) flags.hasFragmentChildren = true
 		} else if ((!nativeParentage || nodeIsFragment) && parent) {
-			parentMap.set(node, parent)
+			ParentLink.set(node, parent)
 		}
 
 		if (isFragment(ref)) {
@@ -280,6 +346,14 @@ function createRenderer(nodeOps, rendererID) {
 
 		return insertBeforeRaw(node, ref)
 	}
+
+	return { createFragment, isFragment, expandFragment, clearFragment, appendNodes, appendNode, insertBefore, removeNode }
+}
+
+function createRenderer(nodeOps, rendererID) {
+	const { isNode, createNode, createTextNode, setProps } = nodeOps
+	const fragments = fragmentOperations(nodeOps)
+	const { createFragment, appendNodes, appendNode } = fragments
 
 	function ensureElement(el) {
 		while (typeof el === 'function') {
@@ -303,59 +377,51 @@ function createRenderer(nodeOps, rendererID) {
 		return createTextNode(el)
 	}
 
-	function normalizeChildren(children) {
-		const normalizedChildren = []
-
-		if (children.length) {
-			let mergedTextBuffer = ''
-			function flushTextBuffer() {
-				if (mergedTextBuffer) {
-					normalizedChildren.push(createTextNode(mergedTextBuffer))
-					mergedTextBuffer = ''
-				}
-			}
-			function processChild(child) {
-				if (child !== null && child !== undefined) {
-					if (isNode(child)) {
-						flushTextBuffer()
-						normalizedChildren.push(child)
-					} else if (isPrimitive(child)) {
-						mergedTextBuffer += String(child)
-					} else if (isSignal(child)) {
-						flushTextBuffer()
-						normalizedChildren.push(createTextNode(child))
-					} else if (typeof child === 'function') {
-						let result = child
-						do {
-							result = result(renderer)
-						} while (typeof result === 'function')
-						processChild(result)
-					} else if (Array.isArray(child)) {
-						flatChildren(child)
-					} else if (isThenable(child)) {
-						flushTextBuffer()
-						normalizedChildren.push(render(createAsync(child), renderer))
-					} else {
-						try {
-							mergedTextBuffer += JSON.stringify(child)
-						} catch(_) {
-							// error is ignored
-							mergedTextBuffer += String(child)
-						}
-					}
-				}
-			}
-			function flatChildren(childArr) {
-				const childArrLength = childArr.length
-				for (let i = 0; i < childArrLength; i++) {
-					processChild(childArr[i])
-				}
-			}
-			flatChildren(children)
-			flushTextBuffer()
+	// Share the recursive traversal across calls. Pass the pending text through
+	// nested lists so each call can release its output without a closure cycle.
+	function normalizeList(children, nodes, text) {
+		const length = children.length
+		for (let i = 0; i < length; i++) {
+			text = normalizeChild(children[i], nodes, text)
 		}
+		return text
+	}
 
-		return normalizedChildren
+	function normalizeChild(child, nodes, text) {
+		if (child === null || child === undefined) return text
+		if (isNode(child)) {
+			if (text) nodes.push(createTextNode(text))
+			nodes.push(child)
+		} else if (isPrimitive(child)) {
+			return text + String(child)
+		} else if (isSignal(child)) {
+			if (text) nodes.push(createTextNode(text))
+			nodes.push(createTextNode(child))
+		} else if (typeof child === 'function') {
+			do {
+				child = child(renderer)
+			} while (typeof child === 'function')
+			return normalizeChild(child, nodes, text)
+		} else if (Array.isArray(child)) {
+			return normalizeList(child, nodes, text)
+		} else if (isThenable(child)) {
+			if (text) nodes.push(createTextNode(text))
+			nodes.push(render(createAsync(child), renderer))
+		} else {
+			try {
+				return text + JSON.stringify(child)
+			} catch (_) {
+				return text + String(child)
+			}
+		}
+		return ''
+	}
+
+	function normalizeChildren(children) {
+		const nodes = []
+		const text = normalizeList(children, nodes, '')
+		if (text) nodes.push(createTextNode(text))
+		return nodes
 	}
 
 	function normalizeElementChildren(children) {
@@ -439,18 +505,13 @@ function createRenderer(nodeOps, rendererID) {
 
 	const renderer = {
 		...nodeOps,
+		...fragments,
 		nodeOps,
 		id: rendererID || Symbol('rEFui renderer'),
 		normalizeChildren,
-		isFragment,
-		expandFragment,
-		clearFragment,
-		createFragment,
+		normalizeElementChildren,
 		createElement,
 		ensureElement,
-		removeNode,
-		appendNode,
-		insertBefore,
 		Fragment,
 		render: renderComponent,
 		text: createTextNode,

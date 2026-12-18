@@ -21,6 +21,8 @@
 import type { Component, ComponentTemplate } from './components.js'
 
 export interface BaseNodeOps<Node = unknown, Fragment = unknown> {
+	/** The host retains fragments as movable parents and handles all reparenting. */
+	groupedFragments?: boolean
 	isNode(node: unknown): node is Node
 	createNode(tag: string): Node
 	createTextNode(content: unknown): Node
@@ -29,7 +31,8 @@ export interface BaseNodeOps<Node = unknown, Fragment = unknown> {
 	/** Return the node's current physical host parent to opt out of core parent tracking. */
 	getParent?(node: Node | Fragment): Node | Fragment | null | undefined
 	removeNode(node: Node | Fragment): void
-	clearChildren?(parent: Node | Fragment, first: Node, last: Node): boolean
+	/** Grouped hosts clear the fragment itself. Flat hosts must validate both anchors. */
+	clearChildren?(parent: Node | Fragment, first?: Node, last?: Node): boolean
 	/** Append children, moving already-parented nodes when getParent is implemented. */
 	appendNode(parent: Node | Fragment, ...children: Array<Node | Fragment>): void
 	/** Insert a node, moving it from its old parent when getParent is implemented. */
@@ -49,6 +52,10 @@ export interface RendererCore<Node = unknown, Fragment = unknown> extends BaseNo
 	expandFragment(node: Fragment): Array<Node | Fragment>
 	clearFragment(node: Fragment): boolean
 	normalizeChildren(children: unknown[]): Array<Node | Fragment>
+	/** Normalizes an element's fresh child array and may reuse it as the result. */
+	normalizeElementChildren(children: unknown[]): Array<Node | Fragment>
+	/** Appends a normalized list with the same parent and fragment handling as appendNode. */
+	appendNodes(parent: Node | Fragment, children: Array<Node | Fragment>): void
 	createElement<P = any>(tag: any, props?: P, ...children: any[]): Node | Fragment | null
 	ensureElement(value: unknown): Node | Fragment | null
 	removeNode(node: Node | Fragment): void

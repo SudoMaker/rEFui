@@ -19,6 +19,17 @@
  */
 
 import type { DOMRendererOptions, DOMDirectiveFactory } from '../renderers/dom.js'
+import type { MaybeSignal, Signal } from '../signal.js'
+
+declare class ClassMatch {
+	private readonly key: unknown
+}
+
+/**
+ * Bind a selected key to class: directives. Moving keys use onCondition.
+ * Template builds enable indexing for consecutive numeric keys.
+ */
+export function createClassSelector<T>(source: Signal<T>, indexed?: boolean): (key: MaybeSignal<T>) => ClassMatch | Signal<boolean>
 
 export const namespaces: Record<string, string>
 export const tagAliases: Record<string, string>

@@ -18,10 +18,11 @@
  * under the License.
  */
 
-import { isSignal, nextTick, peek, bind } from 'refui/signal'
+import { EffectScope, isSignal, nextTick, peek, bind } from 'refui/signal'
 import { createRenderer } from 'refui/renderer'
-import { nop, cachedStrKeyNoFalsy, splitFirst } from 'refui/utils'
+import { nop, cachedStrKeyNoFalsy, splitFirst, isPrimitive } from 'refui/utils'
 import { isProduction } from 'refui/constants'
+import { PrivateTarget } from '../private-slot.js'
 
 /*
 const NODE_TYPES = {
@@ -45,6 +46,103 @@ Apply order:
 */
 
 const defaultRendererID = 'DOM'
+
+function updateText() {
+	// Both callers bind a known signal. Only its value can be nested.
+	const target = this._target
+	const value = this.sources.peek()
+	target.data = typeof value === 'string' ? value : String(peek(value) ?? '')
+}
+
+// Compiler output shares the inert tree only within the same renderer.
+// Import once so clones belong to the live document, not the template document.
+export function createTemplate(html) {
+	const roots = new WeakMap()
+	return function(renderer) {
+		let root = roots.get(renderer)
+		if (!root) {
+			const template = renderer.createNode('template')
+			template.innerHTML = html
+			root = template.ownerDocument.importNode(template.content.firstChild, true)
+			roots.set(renderer, root)
+		}
+		return root.cloneNode(true)
+	}
+}
+
+const templateEvents = /* @__PURE__ */ cachedStrKeyNoFalsy(function(type) {
+	const documents = new WeakSet()
+	let nonExtensible
+	// Each event type has a distinct private name, shared by all documents.
+	class Delegate extends PrivateTarget {
+		#handler
+
+		constructor(node, handler) {
+			super(node)
+			this.#handler = handler
+		}
+
+		static dispatch(event) {
+			for (let node = event.target; node; node = node.parentNode) {
+				const handler = #handler in node ? node.#handler : nonExtensible?.get(node)
+				if (handler && !node.disabled) return handler.call(node, event)
+			}
+		}
+
+		static register(node, handler) {
+			const doc = node.ownerDocument
+			if (!documents.has(doc)) {
+				doc.addEventListener(type, Delegate.dispatch)
+				documents.add(doc)
+			}
+			if (#handler in node) {
+				node.#handler = handler
+				return
+			}
+			try {
+				new Delegate(node, handler)
+			} catch (error) {
+				if (!(error instanceof TypeError)) throw error
+				const handlers = nonExtensible ??= new WeakMap()
+				handlers.set(node, handler)
+			}
+		}
+	}
+	return Delegate.register
+})
+
+export function delegateTemplateEvent(renderer, node, type, handler) {
+	if (typeof handler === 'function') templateEvents(type)(node, handler)
+	else renderer.setProps(node, { ['on:' + type]: handler })
+}
+
+// A template with one live property can use the DOM renderer's cached
+// setter directly. Replacing setProps must still intercept the whole write.
+const templateSetter = Symbol()
+export function bindTemplateProp(renderer, node, key, value) {
+	const resolve = renderer.setProps[templateSetter]
+	if (resolve) resolve(key)(node, value)
+	else renderer.setProps(node, { [key]: value })
+}
+
+// Reuse the cloned text slot for scalar children. Other children still need
+// renderer normalization, including fragment ownership and lazy components.
+export function bindTemplateChild(renderer, node, child, props) {
+	const text = node.firstChild
+	let nodes
+	if (isSignal(child)) {
+		EffectScope._bind(child, text, updateText)
+	} else if (isPrimitive(child)) {
+		const value = String(child ?? '')
+		if (value) text.nodeValue = value
+		else text.remove()
+	} else {
+		text.remove()
+		nodes = renderer.normalizeElementChildren([child])
+	}
+	if (props) renderer.setProps(node, props)
+	if (nodes?.length) renderer.appendNodes(node, nodes)
+}
 
 function createDOMRenderer({
 	rendererID = defaultRendererID,
@@ -143,10 +241,7 @@ function createDOMRenderer({
 	function createTextNode(text) {
 		if (isSignal(text)) {
 			const node = doc.createTextNode('')
-			text.connect(function() {
-				const newData = peek(text) ?? ''
-				node.data = String(newData)
-			})
+			EffectScope._bind(text, node, updateText)
 			return node
 		}
 
@@ -175,6 +270,29 @@ function createDOMRenderer({
 	}
 	function insertBefore(node, ref) {
 		ref.parentNode?.insertBefore(node, ref)
+	}
+
+	// Both hosts validate the reference before mutating the tree. Keep
+	// this specialization with the operation so custom overrides still run.
+	if (native || doc.defaultView?.Node) {
+		insertBefore.forBatch = function(ref) {
+			let parent
+			return function(node) {
+				parent ??= ref.parentNode
+				try {
+					parent?.insertBefore(node, ref)
+				} catch (error) {
+					// A connected callback can move the anchor. The old parent may
+					// fail the hierarchy check before the host checks the reference.
+					const current = ref.parentNode
+					if (current === parent) throw error
+					// Resonance reports a generic error for a stale reference.
+					if (!native && error?.name !== 'NotFoundError' && error?.name !== 'HierarchyRequestError') throw error
+					parent = current
+					parent?.insertBefore(node, ref)
+				}
+			}
+		}
 	}
 
 	const getListenerAdder = cachedStrKeyNoFalsy(function(event) {
@@ -217,20 +335,19 @@ function createDOMRenderer({
 			}
 		}
 	})
-	function addListener(node, event, cb) {
-		getListenerAdder(event)(node, cb)
-	}
 
 	function setAttr(node, attr, val) {
 		if (val === undefined || val === null || val === false) return
+		if (typeof val === 'string') {
+			node.setAttribute(attr, val)
+			return
+		}
 
-		function handler(newVal) {
+		bind(function(newVal) {
 			if (newVal === undefined || newVal === null || newVal === false) node.removeAttribute(attr)
 			else if (newVal === true) node.setAttribute(attr, '')
 			else node.setAttribute(attr, newVal)
-		}
-
-		bind(handler, val)
+		}, val)
 	}
 	// eslint-disable-next-line max-params
 	function setAttrNS(node, attr, val, ns) {
@@ -254,9 +371,7 @@ function createDOMRenderer({
 			switch (prefix) {
 				default: {
 					if (prefix === 'on' || prefix.startsWith('on-')) {
-						return function(node, val) {
-							return addListener(node, prop, val)
-						}
+						return getListenerAdder(prop)
 					}
 					if (onDirective) {
 						const setter = onDirective(prefix, key, prop)
@@ -327,6 +442,7 @@ function createDOMRenderer({
 	function setProps(node, props) {
 		for (let prop in props) getPropSetter(prop)(node, props[prop])
 	}
+	setProps[templateSetter] = getPropSetter
 
 	function useMacro({name, handler}) {
 		macros[name] = handler

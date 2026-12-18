@@ -2,6 +2,7 @@ import {
 	Component,
 	Signal as SignalValue,
 	type AsyncProps,
+	type BatchDisposer,
 	type DynamicProps,
 	type DisposerStore,
 	type ForMethod,
@@ -22,7 +23,20 @@ import {
 } from 'refui'
 import { createDOMRenderer, type DOMRendererOptions } from 'refui/dom'
 import { createHTMLRenderer } from 'refui/html'
+import { createClassSelector, directives } from 'refui/browser'
 import { R } from 'refui/reflow'
+
+const selectedKey = signal<number | null>(null)
+const matchClass = createClassSelector(selectedKey)
+const matchIndexedClass = createClassSelector(selectedKey, true)
+const applySelected = directives.class('selected')
+applySelected(document.body, matchClass(7))
+applySelected(document.body, matchClass(selectedKey))
+applySelected(document.body, matchIndexedClass(8))
+// @ts-expect-error Keys must match the selector's source type.
+matchClass('seven')
+// @ts-expect-error Numeric indexing preserves the selector's key type.
+matchIndexedClass('eight')
 
 const ensured = signal.ensureAll(1, 'two')
 const numberSignal: Signal<number> = ensured[0]
@@ -42,6 +56,7 @@ const disposeConnections: () => void = connect([count], function () {})
 const disposeListeners: () => void = listen([count], function () {})
 const rootScopeIsValid: boolean = scopeValid()
 const disposerStore: DisposerStore = []
+const effectStore: BatchDisposer[] = disposerStore
 const disposeStore = collectDisposers(function () {}, undefined, disposerStore)
 disposeStore()
 
@@ -98,6 +113,8 @@ const domOptions: DOMRendererOptions = {}
 const dom = createDOMRenderer(domOptions)
 const html = createHTMLRenderer({ rendererID: Symbol('HTML test') })
 const htmlFragment = html.createFragment('type test')
+html.appendNodes(htmlFragment, html.normalizeElementChildren([numberSignal]))
+dom.appendNodes(dom.createNode('div'), dom.normalizeElementChildren([stringSignal]))
 const fragmentCleared: boolean = html.clearFragment(htmlFragment)
 createDOMRenderer({ rendererID: Symbol('DOM test') })
 createDOMRenderer({

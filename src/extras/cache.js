@@ -58,7 +58,8 @@ function createCache(tpl) {
 			updateComponent(component, data)
 			return component
 		}
-		return createCacheComponent(data)
+		// Cache disposal owns the slot, even when a short-lived watcher adds it.
+		return untrack(createCacheComponent, data)
 	}
 
 	function getIndex(handler) {

@@ -52,7 +52,14 @@ export function removeFromArr(arr, val) {
 }
 
 export function isPrimitive(val) {
-	return Object(val) !== val
+	// Avoid boxing scalar children. document.all also reports "undefined"
+	// for typeof, but it is an object.
+	switch (typeof val) {
+		case 'object': return val === null
+		case 'function': return false
+		case 'undefined': return val === undefined
+		default: return true
+	}
 }
 export function isThenable(val) {
 	return val && val.then?.call

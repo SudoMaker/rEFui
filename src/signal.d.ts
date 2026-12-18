@@ -19,7 +19,8 @@
  */
 
 export type BatchDisposer = (batch?: boolean) => void
-export type DisposerStore = Array<BatchDisposer | number | undefined>
+/** Caller-supplied stores hold callable disposers. */
+export type DisposerStore = BatchDisposer[]
 export type EffectCallback = () => void
 
 export class EffectScope {

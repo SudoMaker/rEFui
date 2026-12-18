@@ -25,7 +25,8 @@ import {
 } from 'refui/components'
 import { createHTMLRenderer } from 'refui/html'
 import { R as Reflow } from 'refui/reflow'
-import { nextTick, onDispose, signal, watch } from 'refui/signal'
+import { freeze, nextTick, onDispose, scopeValid, signal, watch } from 'refui/signal'
+import { fragmentHTML } from './expected-html.js'
 
 async function settle(turns = 6) {
 	for (let i = 0; i < turns; i++) {
@@ -73,7 +74,7 @@ test('component refs, snapshots, memo helpers, and contexts retain lifecycle bou
 	}, { $ref: signalRef })
 	assert.equal(signalRef.peek(), provider)
 
-	assert.equal(R.serialize(render(provider, R)), '<span>inside<em>memoized</em></span>')
+	assert.equal(R.serialize(render(provider, R)), fragmentHTML('Theme', '<span>inside<em>memoized</em></span>'))
 	assert.ok(callbackRef instanceof Component)
 	assert.equal(memoCalls, 1)
 	assert.deepEqual(runLater(), [callbackRef, 'inside'])
@@ -141,6 +142,10 @@ test('memoized component scopes are destroyed with their captured parent scope',
 	assert.equal(childRuns, 2)
 })
 
+function listHTML(rows) {
+	return `<list>${fragmentHTML('For', rows)}</list>`
+}
+
 test('a memoized page remounts its setup-created keyed For into a fresh Dynamic fragment', async function () {
 	const R = createHTMLRenderer()
 	const entries = signal([{ id: 0 }, { id: 1 }])
@@ -167,24 +172,48 @@ test('a memoized page remounts its setup-created keyed For into a fresh Dynamic 
 		}
 	})
 	const node = render(app, R)
-	assert.equal(R.serialize(node), '<list><row>0</row><row>1</row></list>')
+	assert.equal(R.serialize(node), fragmentHTML('Dynamic', listHTML('<row>0</row><row>1</row>')))
 
 	current.value = null
 	await settle(2)
-	assert.equal(R.serialize(node), '')
+	assert.equal(R.serialize(node), fragmentHTML('Dynamic'))
 	assert.equal(rowDisposals, 2)
 	assert.equal(entries.connected, false)
 	current.value = MemoPage
 	await settle(2)
-	assert.equal(R.serialize(node), '<list><row>0</row><row>1</row></list>')
+	assert.equal(R.serialize(node), fragmentHTML('Dynamic', listHTML('<row>0</row><row>1</row>')))
 	assert.equal(entries.connected, true)
 	entries.value = [{ id: 1 }, { id: 2 }]
 	await settle(2)
-	assert.equal(R.serialize(node), '<list><row>1</row><row>2</row></list>')
+	assert.equal(R.serialize(node), fragmentHTML('Dynamic', listHTML('<row>1</row><row>2</row>')))
 	assert.equal(rowDisposals, 3)
 	dispose(app)
 	assert.equal(rowDisposals, 5)
 	assert.equal(entries.connected, false)
+})
+
+test('Dynamic keeps a retained page reselected by another watcher in the same flush', async function () {
+	const R = createHTMLRenderer()
+	const current = signal(null)
+	const redirect = signal(false)
+	const view = createComponent(function () {
+		const page = keepAlive(() => () => R.c('b', null, 'page'))
+		current.value = page
+		watch(function () {
+			if (redirect.value) current.value = page
+		})
+		return () => R.c(Dynamic, { is: current })
+	})
+	const root = render(view, R)
+	await nextTick()
+	assert.equal(R.serialize(root), fragmentHTML('Dynamic', '<b>page</b>'))
+	current.value = null
+	redirect.value = true
+	await settle()
+	assert.equal(R.serialize(root), fragmentHTML('Dynamic', '<b>page</b>'))
+	dispose(view)
+	await settle()
+	assert.equal(R.serialize(root), fragmentHTML('Dynamic'))
 })
 
 test('keepAlive reattaches one rendered keyed subtree across Dynamic mounts', async function () {
@@ -221,22 +250,22 @@ test('keepAlive reattaches one rendered keyed subtree across Dynamic mounts', as
 		}
 	})
 	const node = render(app, R)
-	assert.equal(R.serialize(node), '<list><row>0</row><row>1</row></list>')
+	assert.equal(R.serialize(node), fragmentHTML('Dynamic', listHTML('<row>0</row><row>1</row>')))
 	assert.equal(pageSetups, 1)
 	assert.equal(listRefCalls, 1)
 
 	current.value = null
 	await settle(2)
-	assert.equal(R.serialize(node), '')
+	assert.equal(R.serialize(node), fragmentHTML('Dynamic'))
 	assert.equal(rowDisposals, 0)
 	assert.equal(entries.connected, true)
 	entries.value = [{ id: 1 }, { id: 2 }]
 	await settle(2)
-	assert.equal(R.serialize(listNode), '<list><row>1</row><row>2</row></list>')
+	assert.equal(R.serialize(listNode), listHTML('<row>1</row><row>2</row>'))
 
 	current.value = AlivePage
 	await settle(2)
-	assert.equal(R.serialize(node), '<list><row>1</row><row>2</row></list>')
+	assert.equal(R.serialize(node), fragmentHTML('Dynamic', listHTML('<row>1</row><row>2</row>')))
 	assert.equal(pageSetups, 1)
 	assert.equal(listRefCalls, 1)
 	assert.equal(rowDisposals, 1)
@@ -285,15 +314,15 @@ test('useKeepAlive creates independently owned retained subtrees per component i
 	const nodeA = render(appA, R)
 	const nodeB = render(appB, R)
 
-	assert.equal(R.serialize(nodeA), '<page>A:0</page>')
-	assert.equal(R.serialize(nodeB), '<page>B:0</page>')
+	assert.equal(R.serialize(nodeA), fragmentHTML('Dynamic', '<page>A:0</page>'))
+	assert.equal(R.serialize(nodeB), fragmentHTML('Dynamic', '<page>B:0</page>'))
 	assert.notEqual(pageNodes.get('A'), pageNodes.get('B'))
 	assert.deepEqual(Object.fromEntries(setupCalls), { A: 1, B: 1 })
 	assert.deepEqual(Object.fromEntries(refCalls), { A: 1, B: 1 })
 
 	currentA.value = null
 	await settle(2)
-	assert.equal(R.serialize(nodeA), '')
+	assert.equal(R.serialize(nodeA), fragmentHTML('Dynamic'))
 	source.value = 1
 	await settle(2)
 	assert.equal(R.serialize(pageNodes.get('A')), '<page>A:1</page>')
@@ -301,7 +330,7 @@ test('useKeepAlive creates independently owned retained subtrees per component i
 
 	currentA.value = alivePages.get('A')
 	await settle(2)
-	assert.equal(R.serialize(nodeA), '<page>A:1</page>')
+	assert.equal(R.serialize(nodeA), fragmentHTML('Dynamic', '<page>A:1</page>'))
 	assert.deepEqual(Object.fromEntries(setupCalls), { A: 1, B: 1 })
 	assert.deepEqual(Object.fromEntries(refCalls), { A: 1, B: 1 })
 
@@ -335,8 +364,8 @@ test('lazy caches successful modules, selects named exports, and rejects missing
 	const firstNode = render(first, R)
 	const secondNode = render(second, R)
 	await settle()
-	assert.equal(R.serialize(firstNode), '<b>first</b>')
-	assert.equal(R.serialize(secondNode), '<b>second</b>')
+	assert.equal(R.serialize(firstNode), fragmentHTML('Future', '<b>first</b>'))
+	assert.equal(R.serialize(secondNode), fragmentHTML('Future', '<b>second</b>'))
 	assert.equal(loads, 1)
 
 	const LazyNamed = lazy(function () {
@@ -345,7 +374,7 @@ test('lazy caches successful modules, selects named exports, and rejects missing
 	const named = createComponent(LazyNamed, { label: 'named', suspensed: false })
 	const namedNode = render(named, R)
 	await settle()
-	assert.equal(R.serialize(namedNode), '<b>named</b>')
+	assert.equal(R.serialize(namedNode), fragmentHTML('Future', '<b>named</b>'))
 
 	const Missing = lazy(function () { return {} }, 'Missing')
 	const missing = createComponent(Missing, {
@@ -356,7 +385,7 @@ test('lazy caches successful modules, selects named exports, and rejects missing
 	})
 	const missingNode = render(missing, R)
 	await settle()
-	assert.equal(R.serialize(missingNode), '<i>SyntaxError</i>')
+	assert.equal(R.serialize(missingNode), fragmentHTML('Future', '<i>SyntaxError</i>'))
 
 	dispose(first)
 	dispose(second)
@@ -378,25 +407,25 @@ test('Fn replaces, clears, and recovers rendered output through its error handle
 		}
 	}, handler)
 	const node = render(view, R)
-	assert.equal(R.serialize(node), '<b>first</b>')
+	assert.equal(R.serialize(node), fragmentHTML('Recoverable', '<b>first</b>'))
 
 	handler.value = null
 	await settle(2)
-	assert.equal(R.serialize(node), '')
+	assert.equal(R.serialize(node), fragmentHTML('Recoverable'))
 	handler.value = function () {
 		return function () {
 			throw new Error('broken')
 		}
 	}
 	await settle(2)
-	assert.equal(R.serialize(node), '<i>Recoverable:broken</i>')
+	assert.equal(R.serialize(node), fragmentHTML('Recoverable', '<i>Recoverable:broken</i>'))
 	handler.value = function () {
 		return function () {
 			return R.c('u', null, 'recovered')
 		}
 	}
 	await settle(2)
-	assert.equal(R.serialize(node), '<u>recovered</u>')
+	assert.equal(R.serialize(node), fragmentHTML('Recoverable', '<u>recovered</u>'))
 	dispose(view)
 })
 
@@ -432,6 +461,58 @@ test('Fn disposes its selected branch through the conditional render owner', fun
 	assert.equal(condition.connected, false)
 })
 
+for (const props of [{}, { indexed: true }, { reactive: true }]) {
+	test(`For releases every row even when cleanup throws: ${JSON.stringify(props)}`, function () {
+		const R = createHTMLRenderer()
+		const source = signal('live')
+		const released = []
+		const failure = new Error('first row')
+		const view = createComponent(For, {
+			entries: [{ id: 1 }, { id: 2 }], track: 'id', ...props
+		}, function ({ item }) {
+			const id = props.reactive ? item.peek().id : item.id
+			onDispose(function () {
+				released.push(id)
+				if (id === 1) throw failure
+			})
+			return () => R.c('span', null, source)
+		})
+		render(view, R)
+		assert.equal(source.connected, true)
+		assert.throws(() => dispose(view), error => error === failure)
+		dispose(view)
+		assert.deepEqual(released, [1, 2])
+		assert.equal(source.connected, false)
+	})
+}
+
+test('For.clear resets entries and reports all row errors in disposal order', async function () {
+	const R = createHTMLRenderer()
+	const entries = signal([{ id: 1 }, { id: 2 }])
+	const failures = [new Error('one'), new Error('two')]
+	let api
+	const view = createComponent(For, {
+		entries, track: 'id', expose(value) { api = value }
+	}, function ({ item }) {
+		const failure = failures[item.id - 1]
+		if (failure) onDispose(() => { throw failure })
+		return R.c('i', null, item.id)
+	})
+	const node = render(view, R)
+	assert.throws(api.clear, function (error) {
+		assert.ok(error instanceof AggregateError)
+		assert.deepEqual(error.errors, failures)
+		return true
+	})
+	await nextTick()
+	assert.deepEqual(entries.peek(), [])
+	assert.equal(R.serialize(node), fragmentHTML('For'))
+	entries.value = [{ id: 3 }]
+	await nextTick()
+	assert.equal(R.serialize(node), fragmentHTML('For', '<i>3</i>'))
+	dispose(view)
+})
+
 test('For expose methods retrieve, remove, and clear keyed entries', async function () {
 	const R = createHTMLRenderer()
 	const entries = signal([{ id: 1, label: 'one' }, { id: 2, label: 'two' }])
@@ -446,16 +527,16 @@ test('For expose methods retrieve, remove, and clear keyed entries', async funct
 		return R.c('b', null, item.label)
 	})
 	const node = render(view, R)
-	assert.equal(R.serialize(node), '<b>one</b><b>two</b>')
+	assert.equal(R.serialize(node), fragmentHTML('For', '<b>one</b><b>two</b>'))
 	assert.equal(api.getItem(2), entries.peek()[1])
 
 	api.remove(1)
 	await nextTick()
-	assert.equal(R.serialize(node), '<b>two</b>')
+	assert.equal(R.serialize(node), fragmentHTML('For', '<b>two</b>'))
 	assert.deepEqual(entries.peek().map(function (item) { return item.id }), [2])
 	api.clear()
 	await nextTick()
-	assert.equal(R.serialize(node), '')
+	assert.equal(R.serialize(node), fragmentHTML('For'))
 	assert.deepEqual(entries.peek(), [])
 	api.clear()
 	dispose(view)
@@ -474,14 +555,14 @@ test('reactive If and Dynamic switch host output and support empty selections', 
 		}
 	})
 	const node = render(view, R)
-	assert.equal(R.serialize(node), '<div><i>yes</i><b>dynamic</b></div>')
+	assert.equal(R.serialize(node), `<div>${fragmentHTML('If', '<i>yes</i>')}${fragmentHTML('Dynamic', '<b>dynamic</b>')}</div>`)
 	condition.value = false
 	selected.value = 'strong'
 	await settle(2)
-	assert.equal(R.serialize(node), '<div><u>no</u><strong>dynamic</strong></div>')
+	assert.equal(R.serialize(node), `<div>${fragmentHTML('If', '<u>no</u>')}${fragmentHTML('Dynamic', '<strong>dynamic</strong>')}</div>`)
 	selected.value = null
 	await settle(2)
-	assert.equal(R.serialize(node), '<div><u>no</u></div>')
+	assert.equal(R.serialize(node), `<div>${fragmentHTML('If', '<u>no</u>')}${fragmentHTML('Dynamic')}</div>`)
 	dispose(view)
 })
 
@@ -504,10 +585,10 @@ test('Async renders fallback, success, onLoad, and caught failure states', async
 	})
 	const successNode = render(success, R)
 	await settle(2)
-	assert.equal(R.serialize(successNode), '<i>loading</i>')
+	assert.equal(R.serialize(successNode), fragmentHTML('Async', '<i>loading</i>'))
 	resolve('done')
 	await settle()
-	assert.equal(R.serialize(successNode), '<b>result:done</b>')
+	assert.equal(R.serialize(successNode), fragmentHTML('Async', fragmentHTML('Then', '<b>result:done</b>')))
 	assert.equal(onLoadCalls, 1)
 
 	const failure = createComponent(Async, {
@@ -521,7 +602,7 @@ test('Async renders fallback, success, onLoad, and caught failure states', async
 	})
 	const failureNode = render(failure, R)
 	await settle()
-	assert.equal(R.serialize(failureNode), '<u>failed</u>')
+	assert.equal(R.serialize(failureNode), fragmentHTML('Async', '<u>failed</u>'))
 	dispose(success)
 	dispose(failure)
 })
@@ -542,11 +623,180 @@ test('Suspense coordinates nested async work and reports empty boundaries', asyn
 	})
 	const node = render(view, R)
 	await settle(2)
-	assert.equal(R.serialize(node), '<i>waiting</i>')
+	assert.equal(R.serialize(node), fragmentHTML('Suspense', '<i>waiting</i>'))
 	resolve('ready')
 	await settle(8)
-	assert.equal(R.serialize(node), '<b>ready</b>')
+	assert.equal(R.serialize(node), fragmentHTML('Suspense', fragmentHTML('Async(suspensed)', fragmentHTML('Then', '<b>ready</b>'))))
 	dispose(view)
+})
+
+function transitionHTML(content) {
+	return fragmentHTML('Transition', fragmentHTML('Async(suspensed)', fragmentHTML('Then', content)))
+}
+
+for (const manual of [false, true]) {
+	test(`Transition rejects a superseded ${manual ? 'manual' : 'automatic'} swap`, async function () {
+		const R = createHTMLRenderer()
+		const current = signal('A')
+		const pending = signal(false)
+		let release
+		const gate = new Promise(resolve => { release = resolve })
+		const view = createComponent(Transition, {
+			pending,
+			async onLoad(state, hasCurrent, swap) {
+				if (current.peek() === 'A') await gate
+				if (manual) await swap()
+			}
+		}, function () {
+			const label = current.value
+			return () => R.c('i', null, label)
+		})
+		const node = render(view, R)
+		await settle()
+		assert.equal(pending.peek(), true)
+		current.value = 'B'
+		await settle()
+		assert.equal(R.serialize(node), transitionHTML('<i>B</i>'))
+		release()
+		await settle()
+		assert.equal(R.serialize(node), transitionHTML('<i>B</i>'))
+		assert.equal(pending.peek(), false)
+		dispose(view)
+	})
+}
+
+test('Transition keeps the current subtree live until its replacement is ready', async function () {
+	const R = createHTMLRenderer()
+	const replace = signal(false)
+	const text = signal('A')
+	let finish
+	const future = new Promise(resolve => { finish = resolve })
+	const view = createComponent(Transition, {}, () => replace.value ? future : () => R.c('i', null, text))
+	const node = render(view, R)
+	await settle()
+	assert.equal(R.serialize(node), transitionHTML('<i>A</i>'))
+	replace.value = true
+	await settle()
+	text.value = 'updated'
+	await settle()
+	assert.equal(R.serialize(node), transitionHTML('<i>updated</i>'))
+	finish(() => R.c('i', null, 'B'))
+	await settle()
+	assert.equal(R.serialize(node), transitionHTML('<i>B</i>'))
+	assert.equal(text.connected, false)
+	dispose(view)
+})
+
+test('Transition gives frozen child callbacks the lifetime of the selected view', async function () {
+	const current = signal(0)
+	const callbacks = []
+	const view = createComponent(Transition, {}, function () {
+		callbacks.push(freeze(() => scopeValid()))
+		return String(current.value)
+	})
+	render(view, createHTMLRenderer())
+	await settle()
+	current.value++
+	await settle()
+	assert.deepEqual(callbacks.map(fn => fn()), [false, true])
+	dispose(view)
+	assert.deepEqual(callbacks.map(fn => fn()), [false, false])
+})
+
+test('Transition keeps a manual swap visible during the rest of onLoad and the next request', async function () {
+	const R = createHTMLRenderer()
+	const text = signal('first')
+	const second = signal(false)
+	const pending = signal(false)
+	let release, finish
+	const gate = new Promise(resolve => { release = resolve })
+	const future = new Promise(resolve => { finish = resolve })
+	const view = createComponent(Transition, {
+		pending,
+		async onLoad(state, hasCurrent, swap) {
+			await swap()
+			if (!hasCurrent) await gate
+		}
+	}, () => second.value ? future : R.c('i', null, text))
+	const node = render(view, R)
+	await settle()
+	assert.equal(R.serialize(node), transitionHTML('<i>first</i>'))
+	second.value = true
+	await settle()
+	release()
+	text.value = 'updated'
+	await settle()
+	assert.equal(R.serialize(node), transitionHTML('<i>updated</i>'))
+	assert.equal(pending.peek(), true)
+	finish('second')
+	await settle()
+	assert.equal(R.serialize(node), transitionHTML('second'))
+	assert.equal(text.connected, false)
+	dispose(view)
+})
+
+test('a late Transition fallback cannot replace the loaded page', async function () {
+	const R = createHTMLRenderer()
+	let release
+	const gate = new Promise(resolve => { release = resolve })
+	const view = createComponent(Transition, {
+		fallback: () => R.c('b', null, 'fallback'),
+		async onLoad(state, hasCurrent, swap) {
+			if (state.loading.peek()) await gate
+			await swap()
+		}
+	}, () => 'ready')
+	const node = render(view, R)
+	await settle()
+	assert.equal(R.serialize(node), transitionHTML('ready'))
+	release()
+	await settle()
+	assert.equal(R.serialize(node), transitionHTML('ready'))
+	dispose(view)
+})
+
+for (const failure of ['child', 'onLoad']) {
+	test(`Transition settles a rejected ${failure} through its error handler`, async function () {
+		const R = createHTMLRenderer()
+		const loading = signal(false)
+		const pending = signal(false)
+		const error = new Error(failure)
+		const errors = []
+		const view = createComponent(Transition, {
+			loading,
+			pending,
+			async onLoad() {
+				if (failure === 'onLoad') throw error
+			},
+			catch(props) {
+				errors.push(props.error)
+				return R.c('b', null, props.error.message)
+			}
+		}, () => failure === 'child' ? Promise.reject(error) : 'ready')
+		const node = render(view, R)
+		await settle()
+		assert.deepEqual(errors, [error])
+		assert.equal(R.serialize(node), fragmentHTML('Transition', `<b>${failure}</b>`))
+		assert.deepEqual([loading.peek(), pending.peek()], [false, false])
+		dispose(view)
+	})
+}
+
+test('Transition clears both external flags when disposed during loading', async function () {
+	const loading = signal(false)
+	const pending = signal(false)
+	let finish
+	const future = new Promise(resolve => { finish = resolve })
+	const view = createComponent(Transition, { loading, pending }, () => future)
+	const R = createHTMLRenderer()
+	const node = render(view, R)
+	assert.deepEqual([loading.peek(), pending.peek()], [true, true])
+	dispose(view)
+	assert.deepEqual([loading.peek(), pending.peek()], [false, false])
+	finish('late')
+	await settle()
+	assert.equal(R.serialize(node), fragmentHTML('Transition'))
+	assert.deepEqual([loading.peek(), pending.peek()], [false, false])
 })
 
 test('Transition exposes state and performs initial and subsequent async handoffs', async function () {
@@ -574,7 +824,7 @@ test('Transition exposes state and performs initial and subsequent async handoff
 	})
 	const node = render(view, R)
 	await settle(10)
-	assert.equal(R.serialize(node), '<b>one</b>')
+	assert.equal(R.serialize(node), transitionHTML('<b>one</b>'))
 	assert.deepEqual(handoffs, [false])
 	assert.equal(loading.peek(), false)
 	assert.equal(pending.peek(), false)
@@ -583,7 +833,7 @@ test('Transition exposes state and performs initial and subsequent async handoff
 
 	value.value = 'two'
 	await settle(10)
-	assert.equal(R.serialize(node), '<b>two</b>')
+	assert.equal(R.serialize(node), transitionHTML('<b>two</b>'))
 	assert.deepEqual(handoffs, [false, true])
 	assert.equal(states[0].leaving.peek(), true)
 	assert.equal(loading.peek(), false)

@@ -13,6 +13,7 @@ import {
 	makeReactive,
 	merge,
 	nextTick,
+	onDispose,
 	peek,
 	poke,
 	read,
@@ -351,6 +352,129 @@ test('createDefer coalesces invalidated work and disposes pending and active cle
 	await nextTick()
 	manual.flush()
 	assert.deepEqual(values, [1, 3])
+})
+
+test('deferred reruns renew dependencies and own their child effects', async function () {
+	const source = signal(0)
+	const child = signal(0)
+	const released = []
+	let output
+	const stop = collectDisposers(function () {
+		output = deferred(function (commit) {
+			const value = source.value
+			watch(() => child.value)
+			onDispose(() => released.push(value))
+			commit(value)
+		})
+	})
+	try {
+		for (const value of [0, 1, 2]) {
+			source.value = value
+			await nextTick()
+			await nextTick()
+			assert.equal(output.peek(), value)
+			assert.equal(child.connected, true)
+		}
+	} finally {
+		stop()
+	}
+	assert.deepEqual(released, [0, 1, 2])
+	assert.equal(child.connected, false)
+	assert.equal(source.connected, false)
+})
+
+test('a failed deferred handler releases its subscriptions and children immediately', function () {
+	const manual = createManualDeferrer()
+	const source = signal(0)
+	const child = signal(0)
+	const stop = collectDisposers(function () {
+		createDefer(manual.defer)(function () {
+			source.value
+			watch(() => child.value)
+			throw new Error('failed deferred setup')
+		})
+	})
+	assert.throws(manual.flush, /failed deferred setup/)
+	assert.equal(source.connected, false)
+	assert.equal(child.connected, false)
+	stop()
+})
+
+test('createSchedule tracks successive writes for both signal and callback inputs', async function () {
+	const manual = createManualDeferrer()
+	const stage = createSchedule(manual.defer)
+	const source = signal(0)
+	let direct, mapped, literal
+	const stop = collectDisposers(function () {
+		direct = stage(source)
+		mapped = stage(commit => commit(source.value * 2))
+		literal = stage(7)
+	})
+	try {
+		for (const value of [0, 1, 2]) {
+			source.value = value
+			await nextTick()
+			await drainDeferrer(manual)
+			assert.deepEqual([direct.peek(), mapped.peek(), literal.peek()], [value, value * 2, 7])
+		}
+	} finally {
+		stop()
+	}
+})
+
+for (const result of [null, 0]) {
+	test(`a completed schedule job with result ${result} never blocks its peers`, async function () {
+		const manual = createManualDeferrer()
+		const stage = createSchedule(manual.defer)
+		const source = signal(0)
+		let output, sibling
+		const stop = collectDisposers(function () {
+			output = stage(function (commit) {
+				source.value
+				commit(result)
+			})
+		})
+		try {
+			await drainDeferrer(manual)
+			assert.equal(output.peek(), result)
+			source.value++
+			await nextTick()
+			await drainDeferrer(manual)
+			const release = collectDisposers(() => { sibling = stage(signal(2)) })
+			await drainDeferrer(manual)
+			release()
+			assert.equal(sibling.peek(), 2)
+		} finally {
+			stop()
+		}
+	})
+}
+
+test('createSchedule counts each in-flight job once across repeated commits and cleanup', async function () {
+	const manual = createManualDeferrer()
+	const stage = createSchedule(manual.defer)
+	const source = signal(0)
+	let finish, slow, fast
+	const stop = collectDisposers(function () {
+		slow = stage(commit => { finish = commit })
+		fast = stage(function (commit) {
+			commit(source.value)
+			commit(source.value + 1)
+		})
+	})
+	try {
+		await drainDeferrer(manual)
+		assert.equal(fast.peek(), undefined)
+		source.value = 2
+		await nextTick()
+		await drainDeferrer(manual)
+		assert.equal(fast.peek(), undefined)
+		finish('ready')
+		await drainDeferrer(manual)
+		assert.deepEqual([slow.peek(), fast.peek()], ['ready', 3])
+	} finally {
+		stop()
+	}
 })
 
 test('default deferred and createSchedule eventually publish their latest value', async function () {

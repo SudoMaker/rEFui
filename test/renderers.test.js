@@ -9,7 +9,8 @@ import { createRenderer } from 'refui/renderer'
 import devRuntime from 'refui/jsx-dev-runtime'
 import runtime from 'refui/jsx-runtime'
 import { R as Reflow, isNode as isReflowNode, markNode } from 'refui/reflow'
-import { nextTick, signal, watch } from 'refui/signal'
+import { EffectScope, collectDisposers, nextTick, signal, watch } from 'refui/signal'
+import { fragmentHTML } from './expected-html.js'
 
 test('HTML serialization omits false boolean attributes and event directives', async function () {
 	const R = createHTMLRenderer()
@@ -54,16 +55,17 @@ test('HTML fragments keep their children when moved after a batched append', fun
 	R.appendNode(outer, R.c('u', null, 'before'), inner, R.c('em', null, 'after'))
 	const firstParent = R.c('div', null, outer)
 	const secondParent = R.c('section')
+	const innerHTML = fragmentHTML('inner', '<b>one</b><i>two</i>')
 
 	assert.equal(
 		R.serialize(firstParent),
-		'<div><u>before</u><b>one</b><i>two</i><em>after</em></div>'
+		`<div>${fragmentHTML('outer', `<u>before</u>${innerHTML}<em>after</em>`)}</div>`
 	)
 
 	R.appendNode(secondParent, inner)
 
-	assert.equal(R.serialize(firstParent), '<div><u>before</u><em>after</em></div>')
-	assert.equal(R.serialize(secondParent), '<section><b>one</b><i>two</i></section>')
+	assert.equal(R.serialize(firstParent), `<div>${fragmentHTML('outer', '<u>before</u><em>after</em>')}</div>`)
+	assert.equal(R.serialize(secondParent), `<section>${innerHTML}</section>`)
 })
 
 test('HTML host operations reparent ordinary nodes', function () {
@@ -93,7 +95,7 @@ test('HTML fragments inserted before ordinary nodes retain their semantic parent
 	R.appendNode(siblingParent, sibling)
 
 	assert.equal(R.clearFragment(fragment), true)
-	assert.equal(R.serialize(parent), '<div></div>')
+	assert.equal(R.serialize(parent), `<div>${fragmentHTML('fragment')}</div>`)
 	assert.equal(R.serialize(siblingParent), '<section><i>sibling</i></section>')
 })
 
@@ -158,7 +160,7 @@ test('bulk-cleared fragment descendants are reused without detached host removal
 	R.insertBefore(inserted, staleReference)
 	R.appendNode(newParent, inserted)
 
-	assert.equal(R.serialize(oldParent), '<div></div>')
+	assert.equal(R.serialize(oldParent), `<div>${fragmentHTML('outer')}</div>`)
 	assert.equal(
 		R.serialize(newParent),
 		'<section><b>direct</b><i>nested</i><em>inserted</em></section>'
@@ -170,6 +172,21 @@ test('single empty-string children remain omitted during normalization', functio
 	const R = createHTMLRenderer()
 
 	assert.deepEqual(R.normalizeChildren(['']), [])
+})
+
+test('nested and reentrant normalization keep separate text buffers and leave inputs intact', function () {
+	const R = createDOMRenderer({ doc: createRecordingDocument() })
+	const middle = R.c('i')
+	const value = signal('label')
+	const nested = Object.freeze(['b', () => {
+		const inner = R.normalizeChildren(['independent', [' call']])
+		assert.deepEqual(inner.map(node => node.data), ['independent call'])
+		return ['c', middle, 'd']
+	}])
+	const input = Object.freeze(['a', nested, 'e', value, ['f', 'g']])
+	const nodes = R.normalizeChildren(input)
+	assert.equal(nodes[1], middle)
+	assert.deepEqual(nodes.map(node => node.data), ['abc', '', 'de', 'label', 'fg'])
 })
 
 test('the development JSX runtime uses the renderer supplied to wrap', function () {
@@ -250,7 +267,7 @@ test('Reflow forwards ordinary props to an async fallback', async function () {
 	const node = render(view, R)
 
 	await nextTick()
-	assert.equal(R.serialize(node), '<i>loading</i>')
+	assert.equal(R.serialize(node), fragmentHTML('Future', '<i>loading</i>'))
 
 	resolve(function () {
 		return R.c('b', null, 'done')
@@ -304,20 +321,19 @@ test('renderer normalizes primitives, nested arrays, objects, functions, signals
 		Promise.resolve('later')
 	])
 	const node = R.c('div', null, children)
-	assert.match(
-		R.serialize(node),
-		/^<div>a1truebc\{&quot;key&quot;:&quot;value&quot;\}\[object Object\]signal/
-	)
+	const prefix = '<div>a1truebc{&quot;key&quot;:&quot;value&quot;}[object Object]'
+	assert.equal(R.serialize(node), `${prefix}signal${fragmentHTML('Async')}</div>`)
 	await nextTick()
 	await nextTick()
-	assert.match(R.serialize(node), /later<\/div>$/)
+	const resolved = fragmentHTML('Async', fragmentHTML('Then', 'later'))
+	assert.equal(R.serialize(node), `${prefix}signal${resolved}</div>`)
 	value.value = 'changed'
 	await nextTick()
-	assert.match(R.serialize(node), /changedlater<\/div>$/)
+	assert.equal(R.serialize(node), `${prefix}changed${resolved}</div>`)
 
 	assert.equal(R.ensureElement([]), null)
 	assert.equal(R.serialize(R.ensureElement(['one'])), 'one')
-	assert.equal(R.serialize(R.ensureElement(['one', 'two'])), 'onetwo')
+	assert.equal(R.serialize(R.ensureElement(['one', 'two'])), fragmentHTML('Array', 'onetwo'))
 })
 
 test('renderer handles host, component, promise, static ref, and render target creation paths', async function () {
@@ -342,7 +358,7 @@ test('renderer handles host, component, promise, static ref, and render target c
 	}))
 	await nextTick()
 	await nextTick()
-	assert.equal(R.serialize(promiseNode), '<u>promise</u>')
+	assert.equal(R.serialize(promiseNode), fragmentHTML('Async', fragmentHTML('Then', '<u>promise</u>')))
 
 	const target = R.c('div')
 	const instance = R.render(target, View, { label: 'target' })
@@ -503,6 +519,66 @@ function createRecordingDocument({ supportsOptions = true } = {}) {
 	return doc
 }
 
+test('DOM text bindings respect callable disposers and pending owner cleanup', async function () {
+	const R = createDOMRenderer({ doc: createRecordingDocument() })
+	const source = signal('first')
+	const owner = new EffectScope()
+	const owned = owner._call(() => R.text(source))
+	const slots = []
+	let external
+	const dispose = collectDisposers(() => { external = R.text(source) }, undefined, slots)
+	const stop = slots[0]
+	assert.equal(typeof stop, 'function')
+	stop()
+	source.value = 'second'
+	await nextTick()
+	assert.equal(owned.data, 'second')
+	assert.equal(external.data, 'first')
+	source.value = 'third'
+	owner.destroy()
+	dispose()
+	await nextTick()
+	assert.equal(owned.data, 'second')
+	assert.equal(source.connected, false)
+})
+
+test('DOM text bindings switch between strings, nested signals and other values', async function () {
+	const R = createDOMRenderer({ doc: createRecordingDocument() })
+	const source = signal('first')
+	const owner = new EffectScope()
+	const node = owner._call(() => R.text(source))
+	assert.equal(node.data, 'first')
+	const nested = signal(null)
+	nested.poke(signal('inside'))
+	for (const [value, expected] of [
+		[nested, 'inside'], [0, '0'], [false, 'false'], [42n, '42'],
+		[null, ''], [undefined, ''], ['last', 'last']
+	]) {
+		source.poke(value)
+		source.trigger()
+		await nextTick()
+		assert.equal(node.data, expected)
+	}
+	owner.destroy()
+	assert.equal(source.connected, false)
+})
+
+test('DOM text binding detaches a failed subscription without disrupting sibling bindings', async function () {
+	const R = createDOMRenderer({ doc: createRecordingDocument() })
+	const failure = new Error('text conversion failed')
+	const invalid = signal({ toString() { throw failure } })
+	const sibling = signal('first')
+	const owner = new EffectScope()
+	const node = owner._call(() => R.text(sibling))
+	assert.throws(() => owner._call(() => R.text(invalid)), error => error === failure)
+	assert.equal(invalid.connected, false)
+	sibling.value = 'second'
+	await nextTick()
+	assert.equal(node.data, 'second')
+	owner.destroy()
+	assert.equal(sibling.connected, false)
+})
+
 test('DOM renderer applies aliases, namespaces, directives, macros, reactive props, text, and listeners', async function () {
 	const doc = createRecordingDocument()
 	const directives = []
@@ -660,7 +736,7 @@ test('Reflow marks abstract nodes and preserves component and async props until 
 	resolve()
 	await nextTick()
 	await nextTick()
-	assert.equal(R.serialize(node), '<i>async</i>')
+	assert.equal(R.serialize(node), fragmentHTML('Future', '<i>async</i>'))
 	dispose(view)
 })
 

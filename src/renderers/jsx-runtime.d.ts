@@ -64,6 +64,9 @@ export interface JSXRuntimeBindings {
 
 export function wrap<R extends Renderer = Renderer>(renderer: R): JSXRuntimeBindings
 
+/** Used by compiled automatic JSX. */
+export function block(render: (renderer: Renderer, ...values: any[]) => any, ...values: any[]): JSX.Element
+
 export const jsx: JSXRuntimeBindings['jsx']
 export const jsxs: JSXRuntimeBindings['jsxs']
 export const Fragment: any

@@ -1,0 +1,13 @@
+{
+  "sourceMaps": true,
+  "jsc": {
+    "parser": { "syntax": "typescript", "tsx": true },
+    "transform": {
+      "react": {
+        "runtime": "automatic",
+        "importSource": "refui",
+        "throwIfNamespace": false
+      }
+    }
+  }
+}
