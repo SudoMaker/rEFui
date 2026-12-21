@@ -5,7 +5,7 @@ import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
-import { auditIfBranches, auditSignalFeedback } from './refui-audit.mjs'
+import { auditIfBranches, auditJSX, auditSignalFeedback } from './refui-audit.mjs'
 
 // Run from a workspace with its own SWC installation, just like the audit CLI.
 const requireFromProject = createRequire(path.join(process.cwd(), 'package.json'))
@@ -116,4 +116,48 @@ test('CLI exits successfully with eager If, feedback, and incomplete syntax cove
 	assert.match(child.stdout, /If ownership: 1 boundaries parsed, 1 advisory warnings/)
 	assert.match(child.stdout, /Signal feedback: 1 recognizable scopes, 1 advisory warnings/)
 	assert.match(child.stdout, /Syntax coverage incomplete: 1 files/)
+})
+
+test('reactive For requires a key only when the imported binding and flag are known', () => {
+	const source = `import { For as Rows } from 'refui'
+		import * as ui from 'refui/components'
+		import { For } from 'other'
+		const a = <Rows entries={rows} reactive />
+		const b = <ui.For reactive={true} entries={rows} />
+		const c = <Rows reactive track="id" />
+		const d = <Rows {...opts} reactive />
+		const e = <ui.For reactive={enabled} />
+		const f = <Rows reactive={false} />
+		const g = <For reactive />
+		function other(Rows) { return <Rows reactive /> }`
+	const result = auditJSX(parseSync(source, { syntax: 'ecmascript', jsx: true }), source, 'table.jsx')
+	assert.deepEqual(result.missingTrack, [4, 5])
+})
+
+test('snapshot checks find nested multiline JSX reads and leave callback reads alone', () => {
+	const source = `// 🐈
+		const view = <For entries={items} track="id" reactive>
+			{({ item }) => <button on:click={() => select(item.value.id)}>
+				{/* {ignored.value} */}
+				{"braces } and item.value"}
+				{$(() => item.value.label)}
+				{(
+					item.value.label
+				)}
+				<span style={{color: item.value.color}} />
+			</button>}
+		</For>`
+	const result = auditJSX(parseSync(source, { syntax: 'typescript', tsx: true }), source, 'table.tsx')
+	assert.deepEqual([...result.snapshots], [8, 10])
+})
+
+test('adapter and JSX hints follow actual imports and static configuration', () => {
+	const source = `import { refui as optimize } from 'refui-compiler/vite'
+		// import {refui} from 'refui-compiler/rspack'
+		const example = "jsxFactory: 'R.c'"
+		export default { oxc: { jsx: { runtime: 'automatic', importSource: 'refui' } },
+			plugins: [optimize({mode:'template'})] }`
+	const result = auditJSX(parseSync(source, { syntax: 'typescript' }), source, 'vite.config.mts')
+	assert.deepEqual([...result.imports], ['refui-compiler/vite'])
+	assert.deepEqual([...result.modes], ['automatic'])
 })

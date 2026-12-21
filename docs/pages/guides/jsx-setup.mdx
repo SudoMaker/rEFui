@@ -12,6 +12,135 @@ Like Solid.js, rEFui is a [Retained Mode](https://en.wikipedia.org/wiki/Retained
 
 > **Note**: For detailed information about rEFui's reactive system and signals, see the [Signals documentation](../concepts/signals.mdx).
 
+## Optional compiler
+
+`refui-compiler` is a separate build-time package. It uses the project's `@swc/core` to optimize JavaScript ES modules after JSX lowering. Keep the usual rEFui runtime in the application. Choose a target for each build.
+
+| Mode | Output | Intended host |
+| --- | --- | --- |
+| `preserve` (default) | Leaves the existing JSX runtime or factory calls intact | Any renderer, including development builds |
+| `ops` | Emits `createNode`, `setProps` and `appendNodes` calls | A concrete rEFui renderer, including native DOM hosts |
+| `template` | Clones a static HTML tree and applies dynamic bindings to each copy | A browser with `createDOMRenderer(defaults)` from the browser preset |
+
+### Vite and Rspack
+
+Add `refui-compiler` and `@swc/core` as development dependencies alongside your existing bundler. Keep the project's JSX transform. For browser templates, use the browser preset. Both plugins default to `ops` and leave development HMR unchanged.
+
+For Vite 8, configure the automatic runtime and add the plugin to `vite.config.js`.
+
+```js
+import { defineConfig } from 'vite'
+import { refui } from 'refui-compiler/vite'
+
+export default defineConfig({
+  oxc: {
+    jsx: { runtime: 'automatic', importSource: 'refui', throwIfNamespace: false }
+  },
+  plugins: [refui({ mode: 'template' })]
+})
+```
+
+For Vite 7, use `esbuild: { jsx: 'automatic', jsxImportSource: 'refui' }` in place of `oxc`. The plugin runs after JSX lowering during builds and skips browser template optimization for SSR.
+
+For Rspack 2, add the plugin to the existing configuration. It registers a post-loader in production. Keep the project's `builtin:swc-loader` rule configured for the rEFui JSX runtime.
+
+```js
+import { refui } from 'refui-compiler/rspack'
+
+export default {
+  // Keep your existing entry, module rules and other plugins.
+  plugins: [refui({ mode: 'template' })]
+}
+```
+
+Both adapters select JSX and TSX files outside `node_modules` by default. Use their `include` and `exclude` options to change the file selection. For example, `refui({ include: /\.[jt]sx?$/, renderer: 'R' })` also handles classic calls written in ordinary JS and TS modules.
+
+### Resonance rDEV
+
+Add `refui-compiler` and `@swc/core` as development dependencies. In `rapp.mjs`, register the post-transform before the existing mounts and launches. It defaults to `ops` and only processes JSX and TSX files that the preceding stage emitted as ES modules.
+
+```js
+import { refui } from 'refui-compiler/rdev'
+
+export default function build(r) {
+  if (r.mode === 'production') r.transform(refui())
+  // Keep the application's existing mounts and launch profiles here.
+}
+```
+
+rDEV still loads the project's `.swcrc` and handles TypeScript and JSX. Use the automatic runtime with `importSource: "refui"` and `throwIfNamespace: false` for namespaced directives. A production-only registration leaves development HMR unchanged. Source maps from SWC are composed with the optimized module's map.
+
+### Other build pipelines
+
+Call `compile` on the JavaScript produced by your existing JSX transform before bundling. Supply its source map if available.
+
+```js
+import { compile } from 'refui-compiler'
+
+const { code, map } = compile(lowered.code, {
+  mode: 'template',
+  filename: 'app.tsx',
+  inputSourceMap: lowered.map
+})
+```
+
+The compiler recognizes the `jsx` and `jsxs` imports from `refui/jsx-runtime`, including aliases. Expressions run when the JSX is evaluated. With Reflow, the renderer creates nodes when the component mounts. Keep the automatic runtime imports in ES module form until after the compiler runs.
+
+Use matching compiler and runtime versions. Both `ops` and `template` use `normalizeElementChildren` and `appendNodes` for general child lists. `createRenderer` provides these methods for all hosts. Host adapters continue to implement `appendNode`.
+
+When a template element has one dynamic child, the compiler puts a text node in the template. The renderer writes primitive values and reactive text into that node. For other children, it removes the placeholder and uses the usual child normalization rules.
+
+For classic JSX or handwritten `R.c(...)` calls, pass `{ mode: 'ops', renderer: 'R' }` or `{ mode: 'template', renderer: 'R' }`. Use the name of the concrete renderer in scope. Reserve that name for rEFui renderers throughout the module. Keep `preserve` for custom factories that override `c`.
+
+In template mode, the compiler serializes ordinary HTML elements, literal text, and static `class`, `id`, `data-*` and `aria-*` attributes. It checks that parsing the markup reproduces the same tree. Dynamic values stay out of the HTML string. Each renderer caches its own prototype and each render gets a fresh clone. The compiler uses renderer operations for unsupported structures and leaves component calls with the runtime by default. Use `ops` for custom tag aliases, namespaces, or hosts without browser template support.
+
+### Local components and list items
+
+For production builds with classic JSX, enable `inlineComponents: true` alongside `renderer: 'R'`. The compiler can combine a local `For` method and its renderer function in both `ops` and `template` modes.
+
+```jsx
+import { For } from 'refui'
+
+const Icon = () => R => <i class="status">•</i>
+const Label = ({ text }) => R => <span>{text}</span>
+const Row = ({ item }) => R => <li><Icon /><Label text={item.label} /></li>
+
+export const List = ({ entries }) => R =>
+  <ul><For entries={entries} track="id">{Row}</For></ul>
+```
+
+The list captures the concrete renderer once. Each item still runs its setup inside its own disposal scope. An item method used elsewhere, or a list that can mount later on another renderer, keeps its original calling convention. In `template` mode, a row that creates callbacks in its render expression keeps its separate render function. Its children can still share a clone.
+
+In `template` mode the compiler can include an eligible local child's HTML in its parent's clone. In the example, one clone supplies the list item, icon and label. A static child with no setup can disappear from the runtime call sequence. A child with setup or bindings keeps its component instance, context and cleanup. Rendering the instance again creates a fresh tree.
+
+This optimization requires a single, unconditional renderer result. It leaves exported components, calls with refs, spreads or children, and markup that changes during HTML parsing on their usual paths. Use `preserve` for hot reload and custom factories.
+
+### Event delegation in templates
+
+Use `{ mode: 'template', delegateEvents: true }` to share one document listener per event type across ordinary HTML elements. The compiler uses the same dispatch for eligible elements it builds with renderer operations, such as buttons with a `type` prop. This can reduce setup work in long lists. Native listeners remain the default.
+
+For example, clicking an icon inside a link calls the link's `on:click` handler. Dispatch stops at the nearest enabled template handler, even when a parent also has a delegated handler. A regular function receives the matched element as `this`. The original event keeps its browser-provided `target` and its document `currentTarget`.
+
+rEFui stores each delegated handler in a private field on its element. Moving the element within the document preserves its handler, even if it leaves the original template. Cloning the element or copying its properties doesn't copy the handler. If the engine rejects a new private field on a sealed element, rEFui keeps that binding in a weak table.
+
+Delegation applies to plain click, double-click, context menu, input, change, keyboard, focus-in/out, mouse and pointer events that bubble. Signal handlers, listener objects, capture, once, passive, custom events and elements outside the compiler's HTML allowlist use native listeners. Native listeners run in browser order and can stop an event before it reaches the document. Keep native handling for detached elements, shadow tree internals, or code that needs each ancestor's handler to run.
+
+### Shared class selectors
+
+When the renderer uses the browser preset's `class:` directive, set `classSelectors: true` in `template` or `ops` mode. This option is independent of event delegation. It is off by default.
+
+```jsx
+const isSelected = onCondition(selectedId)
+const Row = ({ item }) => {
+	const selected = isSelected(item.id)
+	return <li class:active={selected}>{item.label}</li>
+}
+```
+
+The compiler can replace this matcher with [a shared class selector](../reference/presets.mdx#shared-class-selectors). It checks the imported `onCondition` binding and every use of the local `const` matcher. Each result must go directly into a `class:` directive on an element or reach it through a local `const`. Reading a match's value, passing it to another component, exporting the matcher or supplying a compute function keeps the whole matcher on the signal path.
+
+Leave this option off for custom class directives and renderers that do not use the browser preset. The `preserve` mode always leaves the source alone.
+
 ## Classic Transform
 
 This is the recommended approach as it provides the most flexibility, allowing you to use different renderers on a per-component basis. To use it, you need to configure your transpiler (like Babel or esbuild) to use the classic JSX runtime and specify the pragma.

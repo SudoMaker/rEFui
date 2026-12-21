@@ -25,9 +25,10 @@ Implement these methods and pass them to `createRenderer(nodeOps)`:
 - `createTextNode(text): Node`
 - `createAnchor(name?): Node` (used for comment/placeholder anchors)
 - `createFragment(name?): Fragment` (can be a lightweight grouping/anchor)
+- `groupedFragments?: boolean` (set to `true` for hosts that retain the fragment as a parent)
 - `getParent(node): Node | Fragment | null` (optional parent-ownership optimization)
 - `removeNode(node|fragment)`
-- `clearChildren(parent, first, last): boolean` (optional) clears all children only when `first` and `last` prove that the requested fragment owns the complete child range
+- `clearChildren(parent, first?, last?): boolean` (optional bulk removal)
 - `appendNode(parent, ...children)`
 - `insertBefore(node, ref)`
 - `setProps(node|fragment, props: Record<string, unknown>)`
@@ -39,20 +40,10 @@ object. Normalize events, styles, and platform-specific attributes here. Clean
 up in `removeNode` when needed. When a prop value is a signal, subscribe and
 update the native prop/handler on change (see DOM/HTML renderers).
 
-`getParent` is optional. Without it, the renderer core keeps parent entries and
-removes an already-parented node before calling the host append/insert method.
-If it is implemented, return the node's current physical host parent (or
-`null` when detached); the core then tracks only logical fragment ownership.
-In that mode, `appendNode` and `insertBefore` must move already-parented
-ordinary nodes, matching DOM behavior.
-
-`clearChildren` is an optional performance capability, not a required tree
-operation. Return `false` without changing the tree when the parent contains
-anything before `first` or after `last`. When it returns `true`, the renderer
-core restores the fragment anchors; the caller can then dispose the former
-children normally. The DOM renderer implements this with `textContent = ''`;
-tree renderers can clear their child collection. Renderers that omit it
-automatically keep the individual-removal fallback.
+`getParent` returns the current physical host parent or `null` when detached.
+If you implement it, `appendNode` and `insertBefore` must move already-parented
+ordinary nodes. By default, the core tracks logical fragment ownership and
+handles reparenting for renderers that omit `getParent`.
 
 ## Rendering flow
 1) `const R = createRenderer(nodeOps)`  
@@ -60,10 +51,19 @@ automatically keep the individual-removal fallback.
 3) Signals drive retained updates; only touched nodes call `setProps`/append/remove.
 
 ## Fragments
-If the platform lacks fragments, return a lightweight child container from
-`createFragment`. The renderer core recognizes and expands fragments it creates;
-the host `appendNode`/`insertBefore` operations only need to move or flatten the
-raw fragment container they receive.
+By default the core keeps anchors and logical parent links for hosts that
+flatten fragments on insertion, including DOM `DocumentFragment`. A bulk
+clear calls `clearChildren(parent, first, last)`. Return `false` without
+mutating the tree if anything precedes `first` or follows `last`. On success
+the core restores the anchors.
+
+Set `groupedFragments: true` if inserting a fragment keeps it as one movable
+parent, as in the HTML renderer. The host owns reparenting for both individual
+nodes and groups, even when it omits `getParent`. The core skips anchors and
+child bookkeeping. A bulk clear calls `clearChildren(fragment)` without bounds.
+Detach only direct children and preserve the contents of nested groups.
+
+In either mode, omit `clearChildren` to keep individual removal.
 
 ## Props and events
 - Events: detect keys like `on:click` or normalize your own; attach/detach listeners in `setProps`.

@@ -54,3 +54,32 @@ const MyComponent = () => {
 	);
 };
 ```
+
+### Shared class selectors
+
+Use `createClassSelector` from `refui/browser` when many rows display the same selection. Create the selector once in the component that owns the list. This also works without the compiler.
+
+```jsx
+import { For, signal } from 'refui'
+import { createClassSelector } from 'refui/browser'
+
+const Menu = ({ entries }) => {
+	const selectedId = signal(null)
+	const selected = createClassSelector(selectedId)
+	return (
+		<ul>
+			<For entries={entries} track="id">
+				{({ item }) => (
+					<li class:active={selected(item.id)} on:click={() => selectedId.set(item.id)}>
+						{item.label}
+					</li>
+				)}
+			</For>
+		</ul>
+	)
+}
+```
+
+The selector watches `selectedId` once. When it changes, only the previous and new keys receive class updates. Multiple elements can share a key. Each binding is removed with its owner. A signal-valued key uses `onCondition` so the match follows the key as it changes.
+
+Use the returned bindings only with `class:`. Use `onCondition` directly if you need a match signal for other reactive work.

@@ -1,6 +1,6 @@
 {
   "name": "refui-compiler",
-  "version": "0.20.6",
+  "version": "0.30.0",
   "description": "Optimize rEFui renderer calls and automatic JSX output with SWC",
   "type": "module",
   "main": "./src/index.js",

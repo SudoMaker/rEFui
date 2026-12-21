@@ -116,12 +116,15 @@ Use `useAction` when you need a lightweight event channel (fire-and-forget notif
 
 ### Do
 - Use `<For entries={items} track="id">` for stable identity when items have IDs.
+- Use ordinary `For` for stable records with signal fields. Use `<For entries={items} track="id" reactive>` for replacement records. In reactive mode, bind `{$(() => item.value.name)}` to follow the record for that key.
 - Use `indexed` when you need a reactive index.
 - For in-place list mutation (push/splice/sort), call `items.trigger()`.
 - Use `extract`/`derivedExtract` for per-row field subscriptions instead of reading a giant object everywhere.
 
 ### Don’t
 - Don’t use array index as identity unless you truly want “position identity”.
+- Don’t omit `track` or supply duplicate keys in reactive mode. Both throw.
+- Don’t expect `items.trigger()` to refresh plain fields captured by retained rows. Don’t read `{item.value.name}` directly in JSX and expect it to stay live.
 - Don’t rebuild the entire list for small changes if `<For>` can handle it.
 
 ## `onCondition` (high-scale selection/matching)
@@ -134,15 +137,18 @@ Use `useAction` when you need a lightweight event channel (fire-and-forget notif
   - In each row: `const active = isSelected(rowId)` then `class:active={active}`
 - Prefer it over `computed(() => selectedId.value === rowId)` repeated across many rows.
 - Use it to avoid global boolean fan-out by scoping comparisons locally.
+- For browser preset classes alone, share `const isSelected = createClassSelector(selectedId)` from `refui/browser` across the list. Pass `isSelected(rowId)` directly to `class:active`.
 
 ### Don’t
 - Don’t compute “selected” booleans centrally for every row unless you need a precomputed map.
 - Don’t store derived booleans in plain locals; keep them as signals.
+- Don’t read `.value` from a class binding descriptor or pass it to `If`. Keep `onCondition` for general boolean signals.
 
 ## `Fn` (inline dynamic subtrees)
 
 ### Do
 - Use `Fn` when you need an inline render function with its own lifecycle/disposal.
+- Check replacement, clearing and reselecting the same node. Await `nextTick()` before checking deferred removal.
 
 ### Don’t
 - Don’t use `Fn` as a substitute for normal components everywhere; keep it for cases that benefit from scoped lifecycles.
@@ -196,10 +202,22 @@ Use `useAction` when you need a lightweight event channel (fire-and-forget notif
 - Use `on:*` for events; call `preventDefault()` in the handler when needed.
 - Use `class:*` / `style:*` directives (browser preset) for reactive toggles.
 - Use `attr:*` for SVG and when DOM props are read-only; use `prop:*` to force property writes.
+- Use `defer:value={chosen}` when the initial selection depends on the options already being mounted.
 
 ### Don’t
 - Don’t use React-style `onClick` props.
+- Don’t expect changing the options alone to replay a deferred write.
 - Don’t mutate DOM outside macros/effects unless you own the node and clean it up.
+
+## Optional compiler (0.30.0)
+
+### Do
+- Keep the project’s JSX transform. Run the [compiler](compiler.md) on the resulting ES modules. Compare production behavior with `preserve`.
+- Choose `ops` for portable renderer operations and `template` for compatible browser DOM builds.
+
+### Don’t
+- Don’t add compiler dependencies to an app that only needs ordinary JSX.
+- Don’t enable `delegateEvents` when both child and ancestor handlers must run or a handler needs the element as `event.currentTarget`.
 
 ## `$ref` and `expose` (imperative handles)
 

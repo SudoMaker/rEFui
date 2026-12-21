@@ -1,21 +1,178 @@
 ---
-title: Welcome
-description: Official documentation for rEFui, a lightweight and powerful JavaScript library for building reactive user interfaces.
+title: Home
+description: rEFui is a JavaScript framework for reactive interfaces on the web, in native apps, and on embedded devices. Learn how to use signals, components, and renderers.
 weight: 0
 lang: English
 langCode: en
 ---
 
-<div style="height: 100dvh; padding-top: 35%">
+<div class="landing">
+  <div class="intro">
+    <h1><Wordmark /><span>rEFui</span></h1>
+    <p>Build reactive interfaces for web, native, and embedded apps.</p>
+    <p>With rEFui, each JavaScript component runs once. Signals update just the parts of the UI that depend on them.</p>
+    <ButtonGroup>
+      <LinkButton href={ctx.withBase('/getting-started')}>
+        <span>Get started</span>
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 10h14m-6-6 6 6-6 6" /></svg>
+      </LinkButton>
+      <LinkButton variant="ghost" href="https://github.com/SudoMaker/rEFui" target="_blank" rel="noopener noreferrer">
+        <span>GitHub</span>
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 15 15 5M5 5h10v10" /></svg>
+      </LinkButton>
+    </ButtonGroup>
+    <div class="install" role="group" aria-label="Install rEFui with npm">
 
-# Welcome to rEFui!
+```sh
+npm i refui
+```
 
-<ButtonGroup>
-	<LinkButton variant="primary" href="/what-is-refui">What is rEFui?</LinkButton>
-	<LinkButton variant="secondary" href="/getting-started">Get Started</LinkButton>
-	<LinkButton variant="secondary" href="https://github.com/SudoMaker/rEFui" target="_blank">GitHub</LinkButton>
-</ButtonGroup>
+    </div>
+  </div>
+  <section class="example" aria-label="Live examples">
+    <fieldset aria-label="Example">
+      <label>
+        <input type="radio" name="example" value="web" checked />
+        <svg viewBox="0 0 20 20" aria-hidden="true">
+          <rect x="2" y="3" width="16" height="14" rx="2" />
+          <path d="M2 7h16" />
+        </svg>
+        <span>Web</span>
+      </label>
+      <label>
+        <input type="radio" name="example" value="native" />
+        <svg viewBox="0 0 20 20" aria-hidden="true">
+          <rect x="1.5" y="2.5" width="17" height="12" rx="2" />
+          <path d="M10 14.5v3m-4 0h8" />
+        </svg>
+        <span>Native</span>
+      </label>
+      <label>
+        <input type="radio" name="example" value="embedded" />
+        <svg viewBox="0 0 20 20" aria-hidden="true">
+          <rect x="4" y="4" width="12" height="12" rx="2" />
+          <path d="M8 4V1m4 3V1M8 19v-3m4 3v-3M4 8H1m3 4H1m18-4h-3m3 4h-3M8 8h4v4H8z" />
+        </svg>
+        <span>Embedded</span>
+      </label>
+    </fieldset>
+    <div class="web-example">
+      <Counter />
 
-Welcome to the official documentation for rEFui, a lightweight and powerful JavaScript library for building reactive user interfaces. Whether you're a beginner just getting started or an experienced developer looking for detailed API information, these documents will guide you through everything rEFui has to offer.
+```jsx
+import { signal } from 'refui'
 
+function Counter() {
+  const count = signal(0)
+  const dec = () => count.value--
+  const inc = () => count.value++
+  return <div>
+    <button on:click={dec}>−</button>
+    <output>{count}</output>
+    <button on:click={inc}>+</button>
+  </div>
+}
+```
+
+    </div>
+    <div class="native-example">
+      <Volume />
+
+```jsx
+// Resonance DOMKit on macOS
+import { signal, t } from 'refui'
+
+function Volume() {
+  const volume = signal(60)
+  const adjust = ({ target }) => {
+    volume.value = target.value
+  }
+  return <stack distribution="fill"
+    autoLayout left={16} right={16}
+    centerY={0} height={32}>
+    <text text="Volume" />
+    <slider value={volume} step={1}
+      accessibilityLabel="Volume"
+      on:action={adjust} />
+    <text text={t`${volume}%`} />
+  </stack>
+}
+```
+
+    </div>
+    <div class="embedded-example">
+      <ButtonLED />
+
+```js
+import { signal, watch } from 'refui'
+import { constants as io } from 'gpio'
+import * as linux from 'gpio-linux'
+
+const chip = new linux.Controller(0)
+const button = await chip.open({
+  pin: 24, flags: io.PullDown |
+    io.RisingEdge | io.FallingEdge
+})
+const led = await chip.open({
+  pin: 23, initialValue: 0
+})
+
+const pressed = signal()
+button.on('change', ({ value }) => {
+  pressed.value = value
+})
+await button.listen()
+const initial = await button.read()
+pressed.value ??= initial
+
+let writes = Promise.resolve()
+watch(() => {
+  const level = pressed.value
+  writes = writes
+    .then(() => led.write(level))
+    .catch(console.error)
+})
+```
+
+    </div>
+  </section>
 </div>
+
+<nav class="directory" aria-label="Explore the documentation">
+  <section>
+    <h2>Start here</h2>
+
+    - [What is rEFui?](what-is-refui.mdx)
+    - [Getting started](getting-started.mdx)
+    - [JSX setup](guides/jsx-setup.mdx)
+    - [Best practices](guides/best-practices.mdx)
+
+  </section>
+  <section>
+    <h2>Core concepts</h2>
+
+    - [Signals](concepts/signals.mdx)
+    - [Components](concepts/components.mdx)
+    - [Basic components](reference/components/basic.mdx)
+    - [Async components](reference/components/async.mdx)
+
+  </section>
+  <section>
+    <h2>Renderers</h2>
+
+    - [Browser DOM](guides/dom-renderer.mdx)
+    - [Server-side HTML](guides/html-renderer.mdx)
+    - [Custom renderers](guides/custom-renderer.mdx)
+    - [Presets](reference/presets.mdx)
+
+  </section>
+  <section>
+    <h2>API reference</h2>
+
+    - [Signals](reference/signals-api.mdx)
+    - [Core](reference/core-api.mdx)
+    - [Renderer](reference/renderer-api.mdx)
+    - [Scheduling](reference/scheduling-api.mdx)
+
+  </section>
+</nav>

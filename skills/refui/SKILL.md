@@ -1,6 +1,6 @@
 ---
 name: refui
-description: "Build, debug, and migrate rEFui applications using a self-contained guide to retained-mode signals, component lifecycles, memo/keepAlive factories, lists, async UI, DOM/HTML/Reflow renderers, JSX modes, directives, and HMR. Use when library source or separate local documentation may be unavailable."
+description: "Build, debug, and migrate rEFui applications using a self-contained guide to retained-mode signals, component lifecycles, memo/keepAlive factories, lists, async UI, DOM/HTML/Reflow renderers, JSX modes, directives, HMR, and optional refui-compiler builds with Vite, Rspack or Resonance rDEV. Use when library source or separate local documentation may be unavailable."
 ---
 
 # rEFui
@@ -9,10 +9,13 @@ description: "Build, debug, and migrate rEFui applications using a self-containe
 
 Apply rEFui’s retained-mode + signals model correctly, choose the right JSX mode and renderer, and fix reactivity or lifecycle issues without importing assumptions from other UI frameworks. This file is the operative guide: do not require repository documentation, a linked local checkout, MCP documentation, or the bundled reference files to complete ordinary rEFui work.
 
+This guide covers **rEFui 0.30.0**. Check the installed version before using newer APIs. For more examples, see the [do’s and don’ts](references/dos-and-donts.md) and [reactivity pitfalls](references/reactivity-pitfalls.md).
+
 ## Core Pitfalls (skim)
 
 - JSX is evaluated once; `{signal.value}` in JSX is static. Use `{signal}` or a derived `$(() => ...)`.
 - In-place array/object mutation requires `sig.trigger()` (or replace with a new value).
+- Triggering a list updates its structure. A plain field captured by a mounted row stays a snapshot. Use signal fields for mutable records or `<For track="id" reactive>` for replacement records.
 - A reactive scope that writes a signal it also reads can schedule itself repeatedly. Audit this as a possible feedback loop, not an automatic error: guarded or convergent updates may be intentional.
 - Context values are stable; provide signals in context if consumers must react.
 - Passing a signal/computed directly to rEFui control-flow is correct: `<If condition={sig}>` and `<If condition={computed}>` are intended usage. The pitfall is conditional `.value` reads inside JS/derived code that skip later dependencies.
@@ -53,6 +56,7 @@ const Counter = () => {
 - Setup/cleanup: `useEffect(() => { ...; return () => cleanup })`
 - Teardown-only: `onDispose(() => cleanup)`
 - `EffectScope` is the ownership basis for components, effects, and disposer scopes. Work created inside a live scope is automatically released with that owner.
+- If you supply a `DisposerStore` to `collectDisposers` in 0.30.0, keep every entry callable. Its public type is `BatchDisposer[]`.
 - `connect(signals, callback)` and `signal.connect(callback)` subscribe only to the explicitly supplied signals. Reads inside their callbacks are intentionally untracked; create `watch()` explicitly when a callback needs discovered dependencies.
 - `useAction` listeners are event handlers, not reactive effects. Signal reads and writes inside a listener do not subscribe the listener; listener registration is still disposed with its outer scope.
 - Review writes to a scope's own signal dependencies for repeated scheduling and termination. A guard, stable value, or convergent update can make this intentional. Warn when the intent is unclear; do not block or rewrite an understood design, or keep repeating an acknowledged warning. `peek`/`untrack` reads and deferred event callbacks have different tracking semantics.
@@ -65,7 +69,9 @@ const Counter = () => {
 - Two branch children mean true and false, not two true-branch siblings. Use `<If condition={cond}>{() => <><First /><Second /></>}</If>` when both belong to the true branch.
 - Lazy branches are a recommendation, not a hard requirement. Preserve intentional eager construction; discuss the ownership tradeoff only when it matters to the observed behavior.
 - Lists: `<For entries={items} track="id">{({ item, index }) => ...}</For>`; its child is an item method, not a component boundary.
+- Ordinary `For` gives the method the original item. For replacement records with the same ID, add `reactive` and bind `{$(() => item.value.name)}`. Each key keeps its item signal, row state and mounted node across moves. Reactive mode requires `track` and unique keys. Add `indexed` separately for a live index. See [lists and identity](references/lists-cache-memo.md).
 - Inline dynamic subtree with lifecycle: `<Fn ctx={something}>{(ctx) => ...}</Fn>`
+- `Fn` keeps the current branch when the handler returns the same render function. Replacement setup can run before the old scope disposes, and host removal can be deferred. Put branch resources inside the returned render function or its component.
 - `For` has **no** `fallback`; for empty states, wrap with `<If>`.
 - If the condition already exists as a signal/computed, pass it directly. Do not “fix” `<If condition={someSignal}>` into extra `.value` plumbing.
 
@@ -155,7 +161,9 @@ Non-Reflow/custom renderer: wrap Provider children in a function so they inherit
 - HTML renderer (retained SSR/SSG tree): create `createHTMLRenderer()`, produce a node, and call `serialize(node)`. The node remains reactive while its owner is live, but each serialized string is only a snapshot.
 - Reflow is not a host DOM. It stores renderer-agnostic creation functions until DOM, HTML, or a custom renderer resolves them.
 - Do not assume DOM APIs in renderer-neutral components. The only generally allowed host behavior is what the selected renderer contract exposes.
-- Custom renderers may provide `getParent(node)` and own ordinary-node parentage. Without it, the core tracks parentage. A renderer that owns parents must move already-parented ordinary nodes consistently in `appendNode` and `insertBefore`.
+- Custom renderers may provide `getParent(node)` and own ordinary-node parentage. Without it, the core tracks parentage for flat hosts. A renderer that owns parents must move already-parented ordinary nodes consistently in `appendNode` and `insertBefore`.
+- Use `groupedFragments: true` only when the host retains each fragment as a movable parent and handles reparenting itself, as the HTML renderer does. Flat hosts such as DOM keep the core’s logical parent links and anchors. See [JSX and renderers](references/jsx-and-renderers.md).
+- For a native document, use `createDOMRenderer({ doc })` with the host’s options. Supported native documents default to `layoutScheduling: 'microtask'`. The setting is document-wide.
 
 ```jsx
 import { createDOMRenderer } from 'refui/dom'
@@ -169,7 +177,14 @@ createDOMRenderer(defaults).render(document.getElementById('app'), App)
 - Events: `on:click={fn}` (+ `on-once:*`, `on-passive:*`, `on-capture:*`)
 - Classes/styles: `class:active={boolOrSignal}`, `style:color={valueOrSignal}`
 - Attributes vs props: `attr:*` (SVG/read-only), `prop:*` (force property write)
+- Use `<select defer:value={chosen}>` to apply the value after inserting the initial options. A signal stays live. Later changes to the options alone do not repeat the write.
 - Macros: `m:*` for reusable DOM behaviors (renderer-registered handlers)
+
+### Optional compiler (0.30.0)
+
+- Ordinary JSX works with the dependency-free runtime. If the build uses `refui-compiler`, match its version to `refui`. Run the SWC-based pass after JSX lowering while imports are still ES modules, before bundling.
+- `compile()` defaults to `preserve`. The Vite, Rspack and rDEV adapters default to `ops` for direct renderer operations. Choose `template` for static HTML cloning on compatible browser DOM hosts. Keep native and HTML serialization builds on `ops` or `preserve`.
+- `classSelectors`, `inlineComponents` and `delegateEvents` are separate opt-ins. Delegation invokes only the nearest enabled registered handler and leaves `event.currentTarget` on the document. Keep ordinary listeners when element-local delivery or multiple handlers along the path matter. See the [compiler guide](references/compiler.md).
 
 ## Default Policy: Use rEFui Built-ins First
 
@@ -182,14 +197,18 @@ When implementing a requirement, prefer rEFui’s built-in primitives (signals/c
 
 1. Identify **JSX mode** in the target repo:
 	 - **Automatic runtime**: look for `jsx: 'automatic'` + `jsxImportSource: 'refui'` (Vite/esbuild) or `jsxImportSource: "refui"` (tsconfig/Bun).
+	 - Check `oxc.jsx` in Vite 8 and `jsc.transform.react` in SWC for `runtime: 'automatic'`, `importSource: 'refui'` and `throwIfNamespace: false` for namespaced directives.
 	 - **Classic transform**: look for `jsxFactory: 'R.c'` + `jsxFragment: 'R.f'` (Vite/esbuild) or `/** @jsx R.c */` file pragmas.
 2. Identify the **host renderer**:
 	 - Browser apps: `createDOMRenderer(defaults)` from `refui/dom` + `refui/browser` (or `refui/presets/browser` in older repos).
 	 - SSR/SSG: `createHTMLRenderer()` from `refui/html`, then `serialize()`.
 	 - Reflow logic-only modules: `refui/reflow` (often injected via `jsxInject: import { R } from 'refui/reflow'` in classic mode).
 3. Confirm the installed **rEFui version** from `package.json` or the lockfile. Match the import paths and APIs already used by the project; if an API described here is absent from the installed package, do not invent it.
+4. Check for an optional `refui-compiler` pass in the production build. Compare its mode and flags with the development pipeline. See [project triage](references/project-triage.md).
 
 The optional `scripts/refui-audit.mjs <project-root>` command reports advisory JSX/`If` findings and possible signal feedback in recognizable reactive callbacks. Its syntax checks use the target project's or current workspace's installed `@swc/core`, including its binding metadata. Signal feedback checks cover locally declared signals, inline reactive callbacks, direct `.value`/`get`/`touch` reads, and assignments/`set`/`trigger` writes, plus explicit `connect` sources. Signal aliases, indirect helper calls, named callbacks, and cross-module dependencies still need manual review. When the parser is unavailable, report that coverage gap and use the project's authoritative parser if further investigation is needed. Findings never require a zero-warning gate.
+
+The audit also reports compiler imports, potential JSX snapshots from `.value` reads and imported `<For reactive>` uses with no visible `track`. Review dynamic flags, spreads and key uniqueness against real data.
 
 ## When Usage Is Unclear (optional documentation lookup)
 
@@ -212,8 +231,11 @@ Treat lookup results as supporting evidence, not a substitute for the target pro
 - Render elsewhere while retaining logical ownership: `createPortal`, which returns inlet and outlet components.
 - Structured text parsing: `Parse`; positional lists: `UnKeyed`; web-component boundary: `defineCustomElement`.
 - Wide equality matching such as selected-row state: `onCondition(source)` rather than one computed equality per row.
+- For browser preset classes alone, create `const isSelected = createClassSelector(selectedId)` once in the list owner using `refui/browser`. Bind `class:active={isSelected(item.id)}` directly. Use `onCondition` when another consumer needs a boolean signal.
 - Field-level subscriptions from a large object: `extract` or `derivedExtract`.
 - Coalesced expensive work: `createDefer` or `createSchedule`; use returned cancellation/disposal paths.
+
+For detailed examples, see [async UI](references/async-suspense-transition.md) and [portals, parsing and custom elements](references/portals-parse-custom-elements.md).
 
 ### Extras and host boundaries
 
@@ -252,7 +274,8 @@ Treat lookup results as supporting evidence, not a substitute for the target pro
 - Effects: `watch(fn)` for reactive computations; `useEffect(setup)` for setup+cleanup; `onDispose(cleanup)` for teardown.
 - Lists:
 	- Keyed: `<For entries={items} track="id">{({ item }) => ...}</For>`
-	- Unkeyed (perf experiments / reorder heavy): `UnKeyed` from `refui/extras/unkeyed.js`
+	- For records replaced by key, use `<For entries={items} track="id" reactive>{({ item }) => <b>{$(() => item.value.name)}</b>}</For>`.
+	- Unkeyed (perf experiments / reorder heavy): `UnKeyed` from `refui/extras` keeps an item signal per position.
 	- If mutating arrays/objects in place: call `sig.trigger()` after mutation.
 - Async:
 	- `<Async future={promise} fallback={...} catch={...}>{({ result }) => ...}</Async>`
@@ -261,6 +284,7 @@ Treat lookup results as supporting evidence, not a substitute for the target pro
 - DOM directives/events (DOM renderer):
 	- Events: `on:click={...}`, plus options `on-once:*`, `on-passive:*`, `on-capture:*`
 	- Attributes vs props: prefer `attr:` for SVG or when a DOM prop is read-only; use `prop:` to force a property set.
+	- Use `defer:value={chosen}` for a select whose options must exist before the first write.
 	- Preset directives (browser preset): `class:x={boolSignal}`, `style:color={valueOrSignal}`
 	- Macros: `m:name={value}` where `name` is registered on the renderer.
 - Refs/handles:
@@ -281,11 +305,13 @@ Treat lookup results as supporting evidence, not a substitute for the target pro
 
 1. Ask only: preferred package manager (`npm`/`pnpm`/`yarn`/`bun`) and language (JS/TS). Do not ask runtime.
 2. Default to JSX automatic runtime + JavaScript + `refui` latest from npm unless the user specifies otherwise.
-3. For Vite, configure `esbuild: { jsx: 'automatic', jsxImportSource: 'refui' }`. For TS/TSX, use `"jsx": "react-jsx"` and `"jsxImportSource": "refui"` when TypeScript performs the transform; do not configure two competing JSX transforms.
+3. For Vite 8, configure `oxc: { jsx: { runtime: 'automatic', importSource: 'refui', throwIfNamespace: false } }`. For Vite 7, configure `esbuild: { jsx: 'automatic', jsxImportSource: 'refui' }`. For TS/TSX, use `"jsx": "react-jsx"` and `"jsxImportSource": "refui"` when TypeScript performs the transform; do not configure two competing JSX transforms.
 4. Use `.jsx`/`.tsx` for files containing JSX. Create the host renderer once in the entry file and mount the root component there.
 5. A minimal browser entry imports `createDOMRenderer` from `refui/dom`, imports `defaults` from `refui/browser`, creates the renderer, and calls `renderer.render(document.getElementById('app'), App)`.
 6. Add `refurbish` only when HMR is wanted and configure its bundler plugin as described above.
 7. Preserve an existing project’s JSX mode, renderer, import paths, and package manager during unrelated work.
+
+See [project setup](references/project-setup.md) for the package manager commands and complete starter files.
 
 ## Validation
 
@@ -295,5 +321,7 @@ Treat lookup results as supporting evidence, not a substitute for the target pro
 - Validate a production cold launch as well as development/HMR. HMR component wrappers can mask eager setup that fails in a compiled package.
 - For scheduled reactivity, await `nextTick()` before asserting downstream effects or rendered output.
 - Verify unmount and final-owner disposal separately for `memo`, `keepAlive`, `useKeepAlive`, `Dynamic`, async boundaries, lists, listeners, and external resources.
+- For reactive lists, replace a record with a new object of the same key. Verify updated text, preserved row identity after moves and cleanup on removal. For compiled builds, repeat with `preserve` and check event delivery as well.
 - Renderer-neutral tests must not fake browser-only `DocumentFragment` semantics. Test host-specific behavior against the actual host contract, and test HTML behavior with the HTML renderer.
 - Do not patch a test harness or target implementation merely to make an assertion pass; correct the production ownership or behavior that the reproduction exposed.
+- In the rEFui repository, root `npm test` needs no install. With the compiler package’s development dependencies installed, run `npm --prefix compiler test` for compiler, bundler, DOM and type checks. For Resonance, use `resonance --test test/dom/resonance.test.js` and `resonance dev run compiler/test/rdev/rapp.mjs` for the native DOM and rDEV fixtures respectively.

@@ -32,6 +32,8 @@ Then:
 
 ### 2) Install dependencies
 
+rEFui 0.30.0 has no runtime dependencies. The following choices keep optional HMR tooling in the application’s development dependencies. Ordinary JSX needs no `refui-compiler` install.
+
 - npm: `npm i refui` and (recommended for HMR) `npm i -D refurbish`
 - pnpm: `pnpm add refui` and `pnpm add -D refurbish`
 - yarn: `yarn add refui` and `yarn add -D refurbish`
@@ -39,7 +41,23 @@ Then:
 
 ### 3) Configure JSX automatic runtime for rEFui
 
-Create or edit `vite.config.js`:
+Create or edit `vite.config.js`. Check the installed Vite major version and choose one JSX transform.
+
+For **Vite 8**, use Oxc. Allow namespaced directives such as `on:click` and `defer:value`.
+
+```js
+import { defineConfig } from 'vite'
+
+export default defineConfig({
+	oxc: {
+		jsx: { runtime: 'automatic', importSource: 'refui', throwIfNamespace: false },
+	},
+})
+```
+
+If using HMR, add the same `refurbish` import and `plugins` entry shown below.
+
+For **Vite 7**, configure esbuild in `vite.config.js`.
 
 - Add `esbuild.jsx = 'automatic'`
 - Add `esbuild.jsxImportSource = 'refui'`
@@ -53,7 +71,7 @@ Minimal example shape:
 
 Use these minimal files as a known-good starting point.
 
-`vite.config.js`:
+This `vite.config.js` uses Vite 7 with HMR. For Vite 8, replace `esbuild` with the Oxc block above.
 ```js
 import { defineConfig } from 'vite'
 import { refurbish } from 'refurbish/vite'
@@ -147,12 +165,18 @@ Key correctness rule:
 - yarn: `yarn dev`
 - bun: `bun run dev`
 
+Click the counter and verify that the existing button updates. Test a cold production launch as well as the development build. If HMR is enabled, verify a replacement leaves only one active handler.
+
+### Optional production compiler
+
+When optimized output is requested, use matching `refui` and `refui-compiler` versions. The build host supplies `refui-compiler` and `@swc/core` as development tools. Keep the JSX transform and development HMR in place. The Vite plugin runs after JSX lowering during builds. See the [compiler guide](compiler.md) for Vite, Rspack and Resonance rDEV configurations.
+
 ## Minimal file layout (JS)
 
 Use this as the target state when setting up by hand:
 
 - `index.html`: has `<div id="app"></div>` and `<script type="module" src="/src/main.jsx"></script>`
-- `vite.config.js`: enables `jsxImportSource: 'refui'` and `jsx: 'automatic'` (and optionally refurbish)
+- `vite.config.js`: enables automatic JSX with `importSource: 'refui'` in Oxc or `jsxImportSource: 'refui'` and `jsx: 'automatic'` in esbuild (and optionally refurbish)
 - `src/main.jsx`: creates the DOM renderer once and calls `render(...)`
 - `src/App.jsx`: exports the root component
 
@@ -160,6 +184,7 @@ Use this as the target state when setting up by hand:
 
 - Use Vite TS template (`vanilla-ts`) if starting fresh, or add TS later.
 - Ensure JSX runtime is configured (choose one approach, do not mix):
+  - **Vite 8/Oxc** uses the same `oxc.jsx` settings as the JavaScript example above.
   - **Vite/esbuild**: keep `vite.config.ts` with `jsx: 'automatic'` and `jsxImportSource: 'refui'`.
   - **TypeScript**: set `tsconfig.json` with `"jsx": "react-jsx"` and `"jsxImportSource": "refui"`.
 - Use `.tsx` files for JSX.
