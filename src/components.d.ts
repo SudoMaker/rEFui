@@ -74,19 +74,23 @@ export function Fn(
 ): RenderFunction
 
 export interface ForExpose<T = unknown> {
+	/** With track, return the last reconciled record for this key. */
 	getItem(key: unknown): T | undefined
+	/** Splice from the current entries signal by key, or by identity without track. Throws for a plain array. */
 	remove(key: unknown): void
+	/** Clear mounted rows and any pending entries. Throws for a plain array. */
 	clear(): void
 }
 
-export interface ForProps<T = unknown> {
+export type ForProps<T = unknown, Reactive extends boolean = false> = {
 	entries: MaybeSignal<T[]>
-	track?: MaybeSignal<keyof T>
 	indexed?: boolean
 	name?: string
 	expose?: (api: ForExpose<T>) => void
-	children?: ForMethod<T>
-}
+	children?: ForMethod<Reactive extends true ? Signal<T> : T>
+} & (Reactive extends true
+	? { reactive: true; track: MaybeSignal<keyof T> }
+	: { reactive?: false; track?: MaybeSignal<keyof T> })
 
 /**
  * Creates one retained list item. For invokes this method directly inside the
@@ -94,7 +98,10 @@ export interface ForProps<T = unknown> {
  */
 export type ForMethod<T = unknown> = (input: { item: T; index: Signal<number> }) => PossibleRender
 
-export function For<T = unknown>(props: ForProps<T>, method: ForMethod<T>): RenderFunction
+export function For<T = unknown, Reactive extends boolean = false>(
+	props: ForProps<T, Reactive> & { reactive?: Reactive },
+	method: ForMethod<Reactive extends true ? Signal<T> : T>
+): RenderFunction
 
 export interface IfProps {
 	condition?: MaybeSignal<any> | (() => any) | any

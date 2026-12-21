@@ -25,7 +25,6 @@ import { isProduction } from 'refui/constants'
 import { markNode, isNode } from 'refui/reflow'
 import { cached } from 'refui/utils'
 
-const FLAG_FRAG = Symbol(isProduction ? '' : 'F_Fragment')
 const FLAG_SELF_CLOSING = Symbol(isProduction ? '' : 'F_SelfClosing')
 const KEY_TAG_NAME = Symbol(isProduction ? '' : 'K_TagName')
 
@@ -115,10 +114,16 @@ function createHTMLRenderer({
 
 		return makeNode(escapeHtml(String(text ?? '')))
 	}
-	function createFragment() {
+	function createFragment(name) {
 		const frag = makeNode()
-		frag[FLAG_FRAG] = true
+		if (!isProduction && name != null) {
+			frag.debugChildren = []
+			frag.push(createAnchor(`<${name}>`), frag.debugChildren, createAnchor(`</${name}>`))
+		}
 		return frag
+	}
+	function childrenOf(parent) {
+		return parent.nodeName ? parent[3] : parent.debugChildren ?? parent
 	}
 	function getParent(node) {
 		return node.parent
@@ -135,68 +140,37 @@ function createHTMLRenderer({
 
 	function removeNode(node) {
 		if (!node.parent) return
-		removeFromArr(node.parent, node)
+		removeFromArr(childrenOf(node.parent), node)
 		node.parent = null
 	}
 	function clearChildren(parent, first, last) {
-		const children = parent.nodeName ? parent[3] : parent
+		const children = childrenOf(parent)
 		const childCount = children.length
-		if (children[0] !== first || children[childCount - 1] !== last) return false
+		if (first !== undefined && (children[0] !== first || children[childCount - 1] !== last)) return false
 		for (let i = 0; i < childCount; i++) children[i].parent = null
 		children.length = 0
 		return true
 	}
 	function appendNode(parent, ...nodes) {
-		let _parent = parent
-		if (parent.nodeName) {
-			revokeSelfClosing(parent)
-			_parent = parent[3]
-		}
+		revokeSelfClosing(parent)
+		const children = childrenOf(parent)
 		const nodeCount = nodes.length
 		for (let i = 0; i < nodeCount; i++) {
 			const node = nodes[i]
-			if (node[FLAG_FRAG]) {
-				const fragChildCount = node.length
-				for (let j = 0; j < fragChildCount; j++) {
-					node[j].parent = _parent
-				}
-				_parent.push(...node)
-				node.length = 0
-			} else {
-				removeNode(node)
-				_parent.push(node)
-				node.parent = _parent
-			}
+			removeNode(node)
+			children.push(node)
+			node.parent = parent
 		}
 	}
 	function insertBefore(node, ref) {
-		if (node === ref) return
-
-		let parent = ref.parent
-		if (!parent) {
-			return
-		}
-		if (!node[FLAG_FRAG]) {
-			removeNode(node)
-			parent = ref.parent
-		}
-
-		const index = parent.indexOf(ref)
-		if (index > -1) {
-			if (node[FLAG_FRAG]) {
-				const fragChildCount = node.length
-				for (let i = 0; i < fragChildCount; i++) {
-					node[i].parent = parent
-				}
-				parent.splice(index, 0, ...node)
-				node.length = 0
-			} else {
-				parent.splice(index, 0, node)
-				node.parent = parent
-			}
-		} else {
-			throw new ReferenceError('InsertBefore: Ref not in parent!')
-		}
+		const parent = ref.parent
+		if (node === ref || !parent) return
+		removeNode(node)
+		const children = childrenOf(parent)
+		const index = children.indexOf(ref)
+		if (index < 0) throw new ReferenceError('InsertBefore: Ref not in parent!')
+		children.splice(index, 0, node)
+		node.parent = parent
 	}
 
 	const getPropSetter = cachedStrKeyNoFalsy(function (key) {
@@ -242,7 +216,7 @@ function createHTMLRenderer({
 	})
 
 	function setProps(node, props) {
-		if (node[FLAG_FRAG]) return
+		if (!node.nodeName) return
 		const propsNode = node[1]
 		for (let key in props) {
 			getPropSetter(key)(propsNode, props[key])
@@ -250,6 +224,7 @@ function createHTMLRenderer({
 	}
 
 	const nodeOps = {
+		groupedFragments: true,
 		isNode,
 		createNode,
 		createAnchor,

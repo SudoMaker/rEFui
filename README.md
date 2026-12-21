@@ -130,6 +130,8 @@ DOMRenderer.render(document, App)
 
 For detailed instructions on configuring JSX for your project, see the [JSX Setup Guide](docs/pages/guides/jsx-setup.mdx).
 
+The optional [refui-compiler](compiler/README.md) package uses SWC to emit flat renderer operations for native hosts or clone HTML templates in browsers. See [JSX setup](docs/pages/guides/jsx-setup.mdx#optional-compiler) for Vite, Rspack and Resonance rDEV. The runtime works independently.
+
 ## Hot Module Replacement
 
 rEFui has built-in HMR hooks. Use the refurbish plugin for your bundler to inject the minimal dev boilerplate.
@@ -235,6 +237,19 @@ render(document.body, App)
 ## Prebuilt version
 
 You're building your app with a toolchain/compiler/transpiler anyways, so there's no need to provide a prebuilt version.
+
+## Tests
+
+Run `npm test` from a fresh checkout with just Node.js and npm. The runtime suite needs no package installation.
+
+The [compiler](compiler/README.md) package owns the SWC, bundler, jsdom and compiler type tests. Run these commands from the repository root to test against the local rEFui source.
+
+```sh
+npm --prefix compiler install
+npm --prefix compiler test
+```
+
+With Resonance installed, `resonance --test test/dom/resonance.test.js` runs the same DOM fragment checks against the native DOM without npm packages. After installing the compiler tools, run `resonance dev run compiler/test/rdev/rapp.mjs` to check TSX compilation and rendering.
 
 ## Agent Skills
 

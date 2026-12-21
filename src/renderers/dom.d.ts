@@ -49,6 +49,8 @@ export interface DOMRendererOptions<
 > {
 	rendererID?: string | symbol
 	doc?: Doc
+	/** Document-wide layout policy for native hosts that support scheduling. */
+	layoutScheduling?: 'microtask' | 'sync'
 	namespaces?: Record<string, string>
 	tagNamespaceMap?: Record<string, string>
 	tagAliases?: Record<string, string>
@@ -64,6 +66,18 @@ export type DOMRenderer<
 > = RendererFromOps<DOMNodeOps<Node, Fragment, MacroNode>>
 
 export const defaultRendererID: string
+
+/** Compiler output only. The HTML must be a trusted, static, single-root template. */
+export function createTemplate(html: string): (renderer: Pick<DOMRenderer, 'createNode'>) => Element
+
+/** Compiler output only. Registers a bubbling event on an HTML element. */
+export function delegateTemplateEvent(renderer: DOMRenderer, node: Element, type: string, handler: unknown): void
+
+/** Compiler output only. Apply one dynamic property on a cloned element. */
+export function bindTemplateProp(renderer: DOMRenderer, node: Element, key: string, value: unknown): void
+
+/** Compiler output only. The element must have a single cloned text slot. */
+export function bindTemplateChild(renderer: DOMRenderer, node: Element, child: unknown, props?: Record<string, unknown>): void
 
 export function createDOMRenderer<
 	Node = globalThis.Node,

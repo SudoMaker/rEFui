@@ -194,10 +194,11 @@ function Fn({ name = 'Fn', ctx, catch: catchErr }, handler, handleErr) {
 		const fragment = R.createFragment(name)
 		let currentRender = null
 		let currentDispose = null
+		let currentRemove = null
 
 		onDispose(function (batch) {
 			const disposeCurrent = currentDispose
-			currentRender = currentDispose = null
+			currentRender = currentDispose = currentRemove = null
 			disposeCurrent?.(batch)
 		})
 
@@ -219,6 +220,7 @@ function Fn({ name = 'Fn', ctx, catch: catchErr }, handler, handleErr) {
 				currentRender = newRender
 				if (newRender !== undefined && newRender !== null) {
 					const prevDispose = currentDispose
+					const prevRemove = currentRemove
 					const renderReplacement = function () {
 						let newResult = null
 						let errored = false
@@ -234,17 +236,25 @@ function Fn({ name = 'Fn', ctx, catch: catchErr }, handler, handleErr) {
 							}
 						}
 
-						if (!errored && prevDispose) {
-							prevDispose()
+						if (errored && newResult == null) {
+							if (prevDispose) onDispose(prevDispose)
+							return
 						}
 
-						if (newResult !== undefined && newResult !== null) {
+						prevDispose?.()
+						if (newResult != null) {
+							// A clear may already have disposed the previous scope, but
+							// its deferred removal still needs to see the reselected node.
+							prevRemove?.(newResult)
 							R.appendNode(fragment, newResult)
-							onDispose(_fnCleanup.bind(R.removeNode.bind(null, newResult)))
-						} else {
-							if (errored && prevDispose) {
-								onDispose(prevDispose)
+							let mounted = newResult
+							currentRemove = function remove(keep) {
+								if (currentRemove === remove) currentRemove = null
+								const retired = mounted
+								mounted = null
+								if (retired && retired !== keep) R.removeNode(retired)
 							}
+							onDispose(_fnCleanup.bind(currentRemove))
 						}
 					}
 					const renderResult = ownerCtx
@@ -263,28 +273,182 @@ function Fn({ name = 'Fn', ctx, catch: catchErr }, handler, handleErr) {
 }
 markStatic(Fn)
 
-function For({ name = 'For', entries, track, indexed, expose }, itemTemplate) {
+function finishIndexedChunks(oldKeys, target, cursor, R, fragment, getItemNode, positions) {
+	const size = oldKeys.length
+	const next = new Uint32Array(size + 1)
+	const prev = new Uint32Array(size + 1)
+	const tree = new Uint32Array(size + 1)
+	for (let i = 0; i < size; i++) {
+		positions.set(oldKeys[i], i)
+		next[i] = i + 1
+		prev[i] = i ? i - 1 : size
+		tree[i + 1] = ((i + 1) & -(i + 1)) >>> 0
+	}
+	next[size] = 0
+	prev[size] = size - 1
+
+	function rank(end) {
+		let total = 0
+		for (let i = end; i; i -= (i & -i) >>> 0) total += tree[i]
+		return total
+	}
+	function unlink(i) {
+		next[prev[i]] = next[i]
+		prev[next[i]] = prev[i]
+		for (let n = i + 1; n <= size; n += (n & -n) >>> 0) tree[n]--
+	}
+
+	const front = [], back = []
+	let pending = size
+	while (cursor < target.length) {
+		front.length = back.length = 0
+		let scan = next[size]
+		let frontStart = -1
+		while (scan < size && cursor < target.length) {
+			const idx = positions.get(target[cursor])
+			if (idx < scan) break
+			if (idx > scan) {
+				if (frontStart >= 0) front.push(frontStart, cursor)
+				back.push(scan, rank(idx) - rank(scan))
+				frontStart = cursor
+			}
+			scan = next[idx]
+			unlink(idx)
+			pending--
+			cursor++
+		}
+		if (frontStart >= 0) front.push(frontStart, cursor)
+		back.push(scan, pending - rank(scan))
+
+		for (let i = 0; i < front.length; i += 2) {
+			const start = back[i], count = back[i + 1]
+			const nextStart = back[i + 2], nextCount = back[i + 3]
+			if (front[i + 1] - front[i] <= count) {
+				const anchor = getItemNode(oldKeys[start])
+				back[i + 2] = start
+				back[i + 3] = count + nextCount
+				for (let j = front[i]; j < front[i + 1]; j++) R.insertBefore(getItemNode(target[j]), anchor)
+			} else if (nextCount) {
+				const anchor = getItemNode(oldKeys[nextStart])
+				let keyIndex = start
+				for (let j = 0; j < count; j++, keyIndex = next[keyIndex]) R.insertBefore(getItemNode(oldKeys[keyIndex]), anchor)
+				back[i + 2] = start
+				back[i + 3] = count + nextCount
+			} else {
+				const moved = new Array(count)
+				let keyIndex = start
+				for (let j = 0; j < count; j++, keyIndex = next[keyIndex]) moved[j] = getItemNode(oldKeys[keyIndex])
+				R.appendNode(fragment, ...moved)
+			}
+		}
+	}
+}
+
+// Keep the temporary collections small. A dense change is cheaper to reconcile
+// with a fresh map, which also handles duplicate keys in the usual way.
+const sparseKeyLimit = 32
+function diffSparseKeys(before, after, rows, records) {
+	let left = before.length, right = after.length
+	if (left !== right) {
+		// A splice shifts the matching suffix by the change in length.
+		while (left && right && before[left - 1] === after[right - 1]) {
+			left--
+			right--
+		}
+	}
+	const removed = new Set(), added = new Map()
+	let positions = []
+	const shared = Math.min(left, right), end = Math.max(left, right)
+	for (let i = 0; i < end; i++) {
+		if (i < shared && (before[i] === after[i] || Object.is(before[i], after[i]))) continue
+		if (i < left) removed.add(before[i])
+		if (i < right) {
+			if (added.has(after[i])) return null
+			added.set(after[i], rows[i])
+			// An isolated edit has a stable right-hand anchor. For adjacent
+			// changes the range planner can move fewer nodes.
+			if (positions) {
+				if (positions.length && positions[positions.length - 1] === i - 1) positions = null
+				else positions.push(i)
+			}
+		}
+		if (removed.size > sparseKeyLimit || added.size > sparseKeyLimit) return null
+	}
+	for (const id of added.keys()) {
+		// A moved key occurs on both sides. Any other existing key
+		// would duplicate one of the unchanged positions.
+		if (removed.delete(id)) added.delete(id)
+		else if (records ? records.has(id) : before.includes(id)) return null
+	}
+	return { removed: [...removed], added, positions }
+}
+
+// Strict order proves uniqueness without hashing. Only compare primitives
+// of the same type so object keys never invoke coercion hooks.
+function orderedKeys(keys) {
+	const type = typeof keys[0]
+	if (type !== 'number' && type !== 'string' && type !== 'bigint') return false
+	if (keys.length === 1) return true
+	if (typeof keys[1] !== type) return false
+	const ascending = keys[0] < keys[1]
+	for (let i = 1; i < keys.length; i++) {
+		if (typeof keys[i] !== type) return false
+		if (!(ascending ? keys[i - 1] < keys[i] : keys[i - 1] > keys[i])) return false
+	}
+	return true
+}
+
+function For({ name = 'For', entries, track, indexed, reactive, expose }, itemTemplate) {
+	const keyed = track !== undefined && track !== null
+	if (reactive && !keyed) throw new TypeError('Reactive For items require a track key')
 	let currentData = []
 
-	let kv = track && new Map()
+	const keepRecords = !!(reactive || expose)
+	// Plain tracked rows start in mount order. Only a general edit needs
+	// a persistent key index. A full clear starts fresh in array mode.
+	const deferIndex = keyed && !keepRecords && !indexed
+	let kv = keyed && !deferIndex && new Map()
 	let ks = indexed && new Map()
-	let nodeCache = new Map()
-	let disposers = new Map()
+	let items = deferIndex ? [] : new Map()
+	let mountKeys = null
 	let renderedFragment = null
 	let renderedRenderer = null
 	let cleared = false
 
-	function _clear(batch) {
+	function _clear(nextItems) {
+		let errors
+		const linear = Array.isArray(items)
 		try {
-			if (disposers.size && renderedFragment) {
+			if ((linear ? items.length : items.size) && renderedFragment) {
 				cleared = renderedRenderer.clearFragment(renderedFragment)
 			}
-			for (const _dispose of disposers.values()) _dispose(batch)
-			nodeCache = new Map()
-			disposers = new Map()
-			if (ks) ks = new Map()
-		} finally {
-			cleared = false
+		} catch (error) {
+			errors = [error]
+		}
+		if (linear) {
+			for (let i = 0; i < items.length; i++) {
+				try {
+					items[i].destroy(true)
+				} catch (error) {
+					(errors ??= []).push(error)
+				}
+			}
+		} else {
+			for (const scope of items.values()) {
+				try {
+					scope.destroy(true)
+				} catch (error) {
+					(errors ??= []).push(error)
+				}
+			}
+		}
+		cleared = false
+		items = nextItems
+		mountKeys = null
+		if (ks) ks = new Map()
+		if (errors) {
+			if (errors.length === 1) throw errors[0]
+			throw new AggregateError(errors, 'Multiple For cleanups failed')
 		}
 	}
 
@@ -298,31 +462,52 @@ function For({ name = 'For', entries, track, indexed, expose }, itemTemplate) {
 		}
 	}
 
-	function _disposeMount(fragment) {
-		if (renderedFragment !== fragment) return
-		_clear(true)
-		if (kv) kv = new Map()
-		currentData = []
-		renderedFragment = null
-		renderedRenderer = null
+	function clearRows() {
+		if (!currentData.length) return
+		try {
+			_clear(deferIndex ? [] : new Map())
+		} finally {
+			if (kv) kv = deferIndex ? null : new Map()
+			currentData = []
+		}
 	}
 
-	function clear() {
-		if (!currentData.length) return
-		_clear(true)
-		if (kv) kv = new Map()
-		currentData = []
-		if (isSignal(entries) && entries.peek()?.length) entries.set([])
+	function _disposeMount(fragment) {
+		if (renderedFragment !== fragment) return
+		try {
+			clearRows()
+		} finally {
+			renderedFragment = null
+			renderedRenderer = null
+		}
 	}
 
 	if (expose) {
 		function getItem(itemKey) {
+			if (reactive) return kv.get(itemKey)?.peek()
 			return kv ? kv.get(itemKey) : itemKey
 		}
 		function remove(itemKey) {
-			const itemData = getItem(itemKey)
-			removeFromArr(peek(entries), itemData)
-			entries.trigger()
+			if (!isSignal(entries)) throw new TypeError('For.remove requires an entries signal')
+			const data = peek(entries)
+			if (!data?.length) return
+			const key = peek(track)
+			for (let i = 0; i < data.length; i++) {
+				const id = keyed ? data[i][key] : data[i]
+				if (id === itemKey || Object.is(id, itemKey)) {
+					data.splice(i, 1)
+					entries.trigger()
+					return
+				}
+			}
+		}
+		function clear() {
+			if (!isSignal(entries)) throw new TypeError('For.clear requires an entries signal')
+			try {
+				clearRows()
+			} finally {
+				if (entries.peek()?.length) entries.set([])
+			}
 		}
 
 		expose({
@@ -338,39 +523,145 @@ function For({ name = 'For', entries, track, indexed, expose }, itemTemplate) {
 		renderedRenderer = R
 		onDispose(_disposeMount.bind(null, fragment))
 
-		function getItemNode(itemKey) {
-			let node = nodeCache.get(itemKey)
-			if (!node) {
-				const item = kv ? kv.get(itemKey) : itemKey
-				let idxSig = ks ? ks.get(itemKey) : 0
-				if (ks && !idxSig) {
-					idxSig = signal(0)
-					ks.set(itemKey, idxSig)
-				}
-				const dispose = collectDisposers(
-					function () {
-						node = R.ensureElement(itemTemplate({ item, index: idxSig })) || R.createAnchor()
-						nodeCache.set(itemKey, node)
-					},
-					function (batch) {
-						if (cleared) {
-							return
-						}
+		function renderItem(props) {
+			return R.ensureElement(itemTemplate(props)) || R.createAnchor()
+		}
 
-						if (!batch) {
-							nodeCache.delete(itemKey)
-							disposers.delete(itemKey)
-							if (ks) ks.delete(itemKey)
-							if (kv) kv.delete(itemKey)
-						}
-						R.removeNode(node)
-					},
-					[],
-					null
-				)
-				disposers.set(itemKey, dispose)
+		function cleanupItem(batch) {
+			const { key, node } = this
+			this.key = this.node = null
+			if (cleared) return
+			if (!batch) {
+				items.delete(key)
+				if (ks) ks.delete(key)
+				if (kv) kv.delete(key)
 			}
-			return node
+			R.removeNode(node)
+		}
+
+		function mountItem(itemKey, item, index) {
+			// Publish only after setup succeeds, leaving a disposable prefix
+			// if a later item fails.
+			const scope = EffectScope._owned(cleanupItem)
+			scope.node = scope._setup(renderItem, { item, index })
+			scope.key = itemKey
+			return scope
+		}
+
+		function getItemNode(itemKey) {
+			if (mountKeys) return items[mountedIndex(itemKey)].node
+			const existing = items.get(itemKey)
+			if (existing) return existing.node
+			const item = kv ? kv.get(itemKey) : itemKey
+			let index = ks ? ks.get(itemKey) : 0
+			if (ks && !index) {
+				index = signal(0)
+				ks.set(itemKey, index)
+			}
+			const scope = mountItem(itemKey, item, index)
+			items.set(itemKey, scope)
+			return scope.node
+		}
+
+		// A sparse move changes currentData, not disposal order. Only the
+		// bounded set of moved/removed keys and their anchors use this lookup.
+		function mountedIndex(id) {
+			return Number.isNaN(id) ? mountKeys.findIndex(Number.isNaN) : mountKeys.indexOf(id)
+		}
+
+		function removeMounted(id) {
+			if (!mountKeys) return items.get(id).destroy()
+			const i = mountedIndex(id)
+			const scope = items[i]
+			if (i === 0) {
+				mountKeys.shift()
+				items.shift()
+			} else if (i === items.length - 1) {
+				mountKeys.pop()
+				items.pop()
+			} else {
+				mountKeys.splice(i, 1)
+				items.splice(i, 1)
+			}
+			// Both entries are already detached. Skip keyed map deletion.
+			scope.destroy(true)
+		}
+
+		// Apply a single deletion to the private key list. On a mismatch, hand
+		// the scanned prefix to the general diff without rereading any getters.
+		function tryRemoveRange(before, data, key, rows) {
+			const count = rows.length, drop = before.length - count
+			let gap = count, offset = 0
+			for (let i = 0; i < count; i++) {
+				const row = data[i]
+				const hole = row === undefined && !(i in data)
+				const id = hole ? undefined : row[key]
+				if (!hole) {
+					rows[i] = row
+					const prev = before[i + offset]
+					if (id === prev || Object.is(id, prev)) continue
+					if (!offset && id === before[i + drop]) {
+						gap = i
+						offset = drop
+						continue
+					}
+				}
+				const keys = before.slice(0, i + offset)
+				if (offset) keys.splice(gap, drop)
+				if (hole) keys.length++
+				else keys[i] = id
+				return keys
+			}
+
+			const removed = before.splice(gap, drop)
+			if (mountKeys === before) {
+				// Keep the rest owned if an earlier disposer throws.
+				const scopes = items
+				for (let i = gap; i < gap + drop; i++) scopes[i].destroy(true)
+				scopes.splice(gap, drop)
+			} else {
+				for (const id of removed) removeMounted(id)
+			}
+		}
+
+		function mountRange(keys, rows, changes) {
+			const before = currentData
+			// Appending preserves the entire prefix. A disjoint replacement
+			// can release the whole old fragment before mounting the next one.
+			let start = 0
+			if (before.length) {
+				if (keys.length > before.length && before.every((id, i) => id === keys[i] || Object.is(id, keys[i]))) {
+					start = before.length
+				} else if (changes) return false
+			}
+			// Repeated keys require the normal last-record-wins map before
+			// any item methods run. A sparse append was already validated.
+			const unique = !changes && !orderedKeys(keys) ? new Set(keys) : null
+			if (unique && unique.size !== keys.length) return false
+			if (before.length && !start) {
+				if (unique) {
+					if (before.some(id => unique.has(id))) return false
+				} else {
+					const first = keys[0], last = keys[keys.length - 1]
+					const low = first < last ? first : last
+					const high = first < last ? last : first
+					for (const id of before) {
+						if (typeof id !== typeof low || !(id < low || id > high)) return false
+					}
+				}
+				_clear([])
+			}
+			currentData = keys
+			mountKeys = start && mountKeys !== before ? mountKeys.concat(keys.slice(start)) : keys
+			// The row snapshot is private. Reuse its consumed prefix for nodes.
+			for (let i = start; i < keys.length; i++) {
+				const scope = mountItem(keys[i], rows[i], 0)
+				items.push(scope)
+				rows[i - start] = scope.node
+			}
+			if (start) rows.length -= start
+			R.appendNodes(fragment, rows)
+			return true
 		}
 
 		// eslint-disable-next-line complexity
@@ -378,10 +669,115 @@ function For({ name = 'For', entries, track, indexed, expose }, itemTemplate) {
 			_capture(function () {
 				/* eslint-disable max-depth */
 				const data = read(entries)
-				if (!data || !data.length) return clear()
+				if (!data || !data.length) return clearRows()
 
-				let oldData = currentData
-				if (track) {
+				const oldData = currentData
+				let previousRecords = null, changes
+				// After a sparse edit, lists without record subscribers or getItem
+				// use the mounted scopes as their complete key index.
+				const unindexed = Array.isArray(items)
+				let records = unindexed ? null : kv || items
+				const sparse = keyed && oldData.length && (!records || records.size === oldData.length)
+					&& Math.abs(data.length - oldData.length) <= sparseKeyLimit
+				if (reactive || sparse || unindexed) {
+					const key = read(track)
+					let keys, rows = data
+					if (reactive) {
+						keys = oldData.length === data.length ? oldData : new Array(data.length)
+						for (let i = 0; i < data.length; i++) {
+							const id = data[i][key]
+							if (keys === oldData) {
+								if (id === oldData[i] || Object.is(id, oldData[i])) continue
+								keys = oldData.slice(0, i)
+							}
+							keys[i] = id
+						}
+						if (keys === oldData) {
+							for (let i = 0; i < keys.length; i++) kv.get(keys[i]).set(data[i])
+							return
+						}
+					} else {
+						// Read each entry and key once, even if we fall back to a full map.
+						const count = data.length, drop = oldData.length - count
+						rows = new Array(count)
+						let i = 0
+						if (unindexed && drop > 0 && (sparse || mountKeys === oldData)) {
+							keys = tryRemoveRange(oldData, data, key, rows)
+							if (!keys) return
+							i = keys.length
+							keys.length = count
+						} else keys = new Array(count)
+
+						// Equal-length edits may be isolated moves with stable anchors.
+						let gap = unindexed && !drop ? count : -1, moves
+						for (; i < count; i++) {
+							const row = data[i]
+							if (row === undefined && !(i in data)) {
+								gap = -1
+								continue
+							}
+							rows[i] = row
+							const id = row[key]
+							keys[i] = id
+							if (gap >= 0 && id !== oldData[i] && !Object.is(id, oldData[i])) {
+								if (gap === i - 1 || moves?.size === sparseKeyLimit) gap = -1
+								else {
+									if (!moves) moves = new Map()
+									moves.set(oldData[i], i)
+									gap = i
+								}
+							}
+						}
+						if (gap >= 0) {
+							if (!moves) return
+							// Every displaced key must return exactly once. The
+							// unchanged right neighbors provide stable anchors.
+							const positions = [...moves.values()]
+							if (positions.every(i => moves.delete(keys[i]))) {
+								changes = { removed: emptyArr, added: moves, positions }
+							}
+						}
+					}
+					if (sparse && !changes) changes = diffSparseKeys(oldData, keys, rows, records)
+					if (unindexed && (!changes?.positions || changes.added.size)) {
+						if (mountRange(keys, rows, changes)) return
+						records = new Map()
+						for (const scope of items) records.set(scope.key, scope)
+						items = records
+						mountKeys = null
+					}
+					previousRecords = records
+					if (!changes) {
+						const next = new Map()
+						for (let i = 0; i < keys.length; i++) {
+							const id = keys[i]
+							if (reactive && next.has(id)) throw new TypeError('Reactive For items require unique keys')
+							next.set(id, reactive ? kv.get(id) || signal(rows[i]) : rows[i])
+						}
+						kv = next
+						if (kv.size !== keys.length) previousRecords = null
+					} else if (!keepRecords) {
+						kv = changes.added
+					} else {
+						for (const id of changes.removed) kv.delete(id)
+						if (reactive) {
+							for (const [id, row] of changes.added) kv.set(id, signal(row))
+						} else {
+							for (let i = 0; i < keys.length; i++) {
+								if (kv.get(keys[i]) !== rows[i]) kv.set(keys[i], rows[i])
+							}
+						}
+					}
+					currentData = keys
+					if (reactive && previousRecords.size) {
+						const inserted = changes?.added.size && changes.added
+						for (let i = 0; i < keys.length; i++) {
+							const id = keys[i]
+							if (!inserted || !inserted.has(id)) previousRecords.get(id)?.set(rows[i])
+						}
+					}
+				} else if (keyed) {
+					previousRecords = records
 					kv = new Map()
 					const key = read(track)
 					currentData = data.map(function (i) {
@@ -389,136 +785,140 @@ function For({ name = 'For', entries, track, indexed, expose }, itemTemplate) {
 						kv.set(itemKey, i)
 						return itemKey
 					})
+					if (previousRecords.size !== oldData.length || kv.size !== currentData.length) previousRecords = null
 				} else currentData = [...data]
 
-				let newData = null
+				let appendStart = 0
 
-				if (oldData.length) {
+				if (changes?.positions) {
+					// The key scan already identified every changed position.
+					// A pure deletion leaves no rows to move.
+					for (const id of changes.removed) removeMounted(id)
+					for (const i of changes.positions) {
+						const node = getItemNode(currentData[i])
+						if (i + 1 === currentData.length) R.appendNode(fragment, node)
+						else R.insertBefore(node, getItemNode(currentData[i + 1]))
+					}
+					appendStart = currentData.length
+				} else if (oldData.length) {
 					const currentDataLength = currentData.length
-					const obsoleteDataKeys = [...new Set([...currentData, ...oldData])].slice(currentDataLength)
+					let obsoleteDataKeys
+					if (changes) obsoleteDataKeys = changes.removed
+					else if (previousRecords) {
+						obsoleteDataKeys = emptyArr
+						for (let i = 0; i < oldData.length; i++) {
+							const id = oldData[i]
+							if (kv.has(id)) continue
+							if (obsoleteDataKeys === emptyArr) obsoleteDataKeys = []
+							obsoleteDataKeys.push(id)
+						}
+					} else {
+						obsoleteDataKeys = [...new Set([...currentData, ...oldData])].slice(currentDataLength)
+					}
 
 					if (obsoleteDataKeys.length === oldData.length) {
-						_clear(true)
-						newData = currentData
+						_clear(new Map())
 					} else {
 						const obsoleteDataKeysLength = obsoleteDataKeys.length
 						if (obsoleteDataKeysLength) {
 							for (let i = 0; i < obsoleteDataKeysLength; i++) {
-								disposers.get(obsoleteDataKeys[i])()
+								items.get(obsoleteDataKeys[i]).destroy()
 								removeFromArr(oldData, obsoleteDataKeys[i])
 							}
 						}
 
-						const newDataKeys = new Set(
+						// Unique keys already have a lookup table. Otherwise keep the
+						// identity-based set difference for additions.
+						const added = changes ? changes.added : previousRecords ? null : new Set(
 							[...new Set([...oldData, ...currentData])].slice(oldData.length)
 						)
-						const hasNewKeys = !!newDataKeys.size
-
-						let newDataCursor = 0
-
-						while (newDataCursor < currentDataLength) {
-							if (!oldData.length) {
-								if (newDataCursor) newData = currentData.slice(newDataCursor)
-								break
-							}
-
-							const frontSet = []
-							const backSet = []
-
-							let frontChunk = []
-							let backChunk = []
-
-							let prevChunk = frontChunk
-
-							let oldDataCursor = 0
-							let oldItemKey = oldData[0]
-
-							let newItemKey = currentData[newDataCursor]
-
-							const oldDataLength = oldData.length
-							while (oldDataCursor < oldDataLength) {
-								const isNewKey = hasNewKeys && newDataKeys.has(newItemKey)
-								if (isNewKey || oldItemKey === newItemKey) {
-									if (prevChunk !== frontChunk) {
-										backSet.push(backChunk)
-										backChunk = []
-										prevChunk = frontChunk
+						const hasNewRows = added ? added.size > 0 : oldData.length !== currentDataLength
+						let cursor = 0, passes = 0
+						let front, back
+						while (oldData.length && cursor < currentDataLength) {
+							let skipEnd = 0
+							let frontStart = -1, backStart = -1
+							if (front) front.length = back.length = 0
+							const oldLength = oldData.length
+							for (let oldCursor = 0; oldCursor < oldLength;) {
+								const oldKey = oldData[oldCursor]
+								const key = currentData[cursor]
+								const fresh = hasNewRows && cursor < currentDataLength
+									&& (added ? added.has(key) : !previousRecords.has(key))
+								if (fresh || (cursor < currentDataLength && (oldKey === key || Object.is(oldKey, key)))) {
+									if (backStart !== -1) {
+										back.push(backStart, skipEnd)
+										backStart = -1
+										frontStart = cursor
 									}
+									if (fresh) R.insertBefore(getItemNode(key), getItemNode(oldKey))
+									else oldCursor++
+									cursor++
+								} else {
+									if (backStart === -1) {
+										if (!back) { front = []; back = [] }
+										if (frontStart !== -1) front.push(frontStart, cursor)
+										backStart = skipEnd
+									}
+									// Skip a whole unmatched run. indexOf cannot find a
+									// NaN key, so keep comparing those with Object.is.
+									let end = oldCursor + 1
+									if (!Number.isNaN(key)) {
+										end = oldData.indexOf(key, end)
+										if (end === -1) end = oldLength
+									}
+									if (skipEnd !== oldCursor) oldData.copyWithin(skipEnd, oldCursor, end)
+									skipEnd += end - oldCursor
+									oldCursor = end
+								}
+							}
+							if (back) {
+								if (backStart === -1) {
+									if (frontStart !== -1) front.push(frontStart, cursor)
+									back.push(skipEnd, skipEnd)
+								} else back.push(backStart, skipEnd)
 
-									frontChunk.push(newItemKey)
-
-									if (isNewKey) {
-										R.insertBefore(getItemNode(newItemKey), getItemNode(oldItemKey))
+								for (let i = 0; i < front.length; i += 2) {
+									const f0 = front[i], f1 = front[i + 1]
+									const b0 = back[i], b1 = back[i + 1]
+									if (f1 - f0 <= b1 - b0) {
+										const anchor = getItemNode(oldData[b0])
+										back[i + 2] = b0
+										for (let j = f0; j < f1; j++) R.insertBefore(getItemNode(currentData[j]), anchor)
+									} else if (back[i + 3] > b1) {
+										const anchor = getItemNode(oldData[b1])
+										for (let j = b0; j < b1; j++) R.insertBefore(getItemNode(oldData[j]), anchor)
+										back[i + 2] = b0
 									} else {
-										oldDataCursor += 1
-										oldItemKey = oldData[oldDataCursor]
+										const moved = new Array(b1 - b0)
+										for (let j = b0; j < b1; j++) moved[j - b0] = getItemNode(oldData[j])
+										R.appendNode(fragment, ...moved)
 									}
-									newDataCursor += 1
-									newItemKey = currentData[newDataCursor]
-								} else {
-									if (prevChunk !== backChunk) {
-										frontSet.push(frontChunk)
-										frontChunk = []
-										prevChunk = backChunk
-									}
-									backChunk.push(oldItemKey)
-									oldDataCursor += 1
-									oldItemKey = oldData[oldDataCursor]
 								}
 							}
-
-							if (prevChunk === frontChunk) {
-								frontSet.push(frontChunk)
+							oldData.length = skipEnd
+							if (previousRecords && !hasNewRows && ++passes === 3 && oldData.length >= 64) {
+								// The indexed planner overwrites its map with positions.
+								const positions = previousRecords === kv || previousRecords === items ? new Map() : previousRecords
+								finishIndexedChunks(oldData, currentData, cursor, R, fragment, getItemNode, positions)
+								cursor = currentDataLength
 							}
-
-							backSet.push(backChunk)
-							frontSet.shift()
-
-							const frontSetLength = frontSet.length
-							for (let i = 0; i < frontSetLength; i++) {
-								const fChunk = frontSet[i]
-								const bChunk = backSet[i]
-
-								if (fChunk.length <= bChunk.length) {
-									const beforeAnchor = getItemNode(bChunk[0])
-									backSet[i + 1] = bChunk.concat(backSet[i + 1])
-									bChunk.length = 0
-
-									const fChunkLength = fChunk.length
-									for (let j = 0; j < fChunkLength; j++) {
-										R.insertBefore(getItemNode(fChunk[j]), beforeAnchor)
-									}
-								} else if (backSet[i + 1].length) {
-									const beforeAnchor = getItemNode(backSet[i + 1][0])
-
-									const bChunkLength = bChunk.length
-									for (let j = 0; j < bChunkLength; j++) {
-										R.insertBefore(getItemNode(bChunk[j]), beforeAnchor)
-									}
-
-									backSet[i + 1] = bChunk.concat(backSet[i + 1])
-									bChunk.length = 0
-								} else {
-									R.appendNode(fragment, ...bChunk.map(getItemNode))
-								}
-							}
-
-							oldData = [].concat(...backSet)
 						}
+						appendStart = cursor
 					}
-				} else {
-					newData = currentData
 				}
 
-				if (newData) {
-					const newDataLength = newData.length
+				if (appendStart < currentData.length) {
+					const newData = currentData
+					const newDataLength = newData.length - appendStart
 					const newNodes = new Array(newDataLength)
 					for (let i = 0; i < newDataLength; i++) {
-						newNodes[i] = getItemNode(newData[i])
+						newNodes[i] = getItemNode(newData[i + appendStart])
 					}
-					R.appendNode(fragment, ...newNodes)
+					R.appendNodes(fragment, newNodes)
 				}
 
+				if (changes && !keepRecords) kv = null
 				flushKS()
 			})
 		)
@@ -751,29 +1151,29 @@ function Async(
 }
 markStatic(Async)
 
+function prepareSuspense(R, children) {
+	const prevFutureList = currentFutureList
+	currentFutureList = []
+	try {
+		const future = new Promise(function (resolve) {
+			resolve(children.map(R.ensureElement))
+		})
+		return currentFutureList.length
+			? Promise.all(currentFutureList).then(() => future)
+			: future
+	} finally {
+		currentFutureList = prevFutureList
+	}
+}
+
 function Suspense({ name = 'Suspense', fallback, catch: catchErr, onLoad, ...props }, ...children) {
 	if (!children.length) {
 		return
 	}
 
 	return function (R) {
-		const prevFutureList = currentFutureList
-		currentFutureList = []
-
-		const future = new Promise(function (resolve) {
-			resolve(children.map(R.ensureElement))
-		})
-
-		const _future = currentFutureList.length
-			? Promise.all(currentFutureList).then(function () {
-					return future
-				})
-			: future
-
-		const result = _asyncContainer.call(_future, name, fallback, catchErr, onLoad, false, props, children)(R)
-
-		currentFutureList = prevFutureList
-		return result
+		const future = prepareSuspense(R, children)
+		return _asyncContainer.call(future, name, fallback, catchErr, onLoad, false, props, children)(R)
 	}
 }
 markStatic(Suspense)
@@ -798,138 +1198,115 @@ function Transition(
 		const currentElement = signal()
 		data ??= Object.create(null)
 
-		let currentState = null
-
+		let current = null
+		let candidate = null
+		let initial = null
+		let stopFallback = null
 		let disposed = false
-		let currentDispose = null
-		let pendingDispose = null
-		let pendingElement = null
 
 		onDispose(function () {
 			disposed = true
-			if (pendingDispose) {
-				pendingDispose()
-				pendingDispose = null
-				pendingElement = null
-				pending.set(false)
-			}
-			if (currentDispose) {
-				currentDispose()
-				currentDispose = null
-			}
-			currentState = null
+			current = candidate = initial = null
+			loading.set(false)
+			pending.set(false)
 		})
 
 		function createState() {
-			const leaving = signal(false)
 			const entered = signal(false)
-			const entering = entered.inverse()
-
 			return {
 				__proto__: null,
 				loading,
 				pending,
-				leaving,
+				leaving: signal(false),
 				entered,
-				entering,
+				entering: entered.inverse(),
 				data
 			}
 		}
 
-		async function _onLoad(_pendingElement, state) {
-			if (disposed) {
-				return
+		function commit(view, element) {
+			const previous = current
+			current = view
+			currentElement.set(element)
+			if (view !== initial) {
+				initial = null
+				stopFallback?.()
+				stopFallback = null
+			}
+			if (previous !== view) previous?.scope?.destroy()
+		}
+
+		async function handoff(view, element) {
+			const isFallback = view === initial
+			if (!isFallback && candidate !== view) return
+			if (!isFallback) loading.set(false)
+
+			function swap() {
+				if (view === current || view !== (isFallback ? initial : candidate)) return
+				commit(view, element)
 			}
 
 			if (userOnLoad) {
-				if (currentState && currentElement.peek()) {
-					currentState.leaving.set(true)
-				}
-				let swapped = false
-				function swap() {
-					if (swapped) {
-						return
-					}
-					currentElement.set(_pendingElement)
-					swapped = true
+				current?.state.leaving.set(true)
+				await userOnLoad(view.state, !!current, function () {
+					swap()
 					return nextTick()
-				}
-				await userOnLoad(state, !!currentState, swap)
-				currentState = state
-				if (swapped) {
-					return
-				}
+				})
 			}
-
-			currentElement.set(_pendingElement)
+			swap()
 		}
 
-		watch(function () {
-			const state = createState()
+		async function load(view, future) {
+			try {
+				await handoff(view, await future)
+			} catch (error) {
+				if (candidate !== view) return
+				const handler = peek(catchErr ?? handleErr)
+				if (handler == null) throw error
+				commit(view, typeof handler === 'function'
+					? () => handler({ error, state: view.state })
+					: handler)
+			} finally {
+				if (candidate === view) {
+					candidate = null
+					loading.set(false)
+					pending.set(false)
+				}
+			}
+		}
 
+		// Each request owns both the synchronous child setup and its async
+		// descendants. Only the selector's subscriptions renew on a rerun.
+		const createView = freeze(function () {
+			return new EffectScope()
+		})
+		watch(_capture(function () {
+			if (candidate && candidate !== current) candidate.scope.destroy()
+			if (current) current.state.leaving.set(false)
+
+			const scope = createView()
+			const state = scope._call(createState)
+			const view = candidate = { scope, state }
 			const future = new Promise(function (resolve) {
-				resolve(then(state))
-			})
-
-			let _dispose = null
-			let _element = null
-
-			if (pendingDispose) {
-				pendingDispose()
-				pendingDispose = null
-			}
-
-			async function onLoad() {
-				if (_element !== pendingElement) {
-					_dispose()
-					return
-				}
-
-				loading.set(false)
-				await _onLoad(pendingElement, state)
-
-				if (_dispose !== pendingDispose) {
-					_dispose()
-					return
-				}
-
-				pending.set(false)
-
-				currentDispose?.()
-				currentDispose = pendingDispose
-				pendingDispose = null
-				pendingElement = null
-			}
-
-			pendingDispose = _dispose = collectDisposers(function () {
-				pendingElement = _element = Suspense(
-					{ name: 'TransitionContainer', onLoad, catch: catchErr ?? handleErr, state },
-					function () {
-						return future
-					}
-				)(R)
+				resolve(scope._trackSetup(then, state))
 			})
 
 			loading.set(true)
 			pending.set(true)
-		})
+			load(view, scope._call(prepareSuspense, R, [future]))
+		}))
 
 		if (fallback) {
 			nextTick(
 				capture(function () {
-					if (disposed || currentElement.peek()) {
-						return
-					}
-					currentDispose = watch(function () {
+					if (disposed || current) return
+					stopFallback = watch(function () {
 						const handler = read(fallback)
-						if (handler) {
-							const state = createState()
-							if (typeof handler === 'function') {
-								_onLoad(handler.bind(null, state), state)
-							} else {
-								_onLoad(handler, state)
-							}
-						}
+						initial = null
+						if (!handler) return
+						const state = createState()
+						initial = { state }
+						handoff(initial, typeof handler === 'function' ? handler.bind(null, state) : handler)
 					})
 				})
 			)

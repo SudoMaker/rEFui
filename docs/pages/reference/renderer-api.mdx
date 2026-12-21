@@ -29,6 +29,7 @@ const customRenderer = createRenderer({
 	createTextNode: (text) => /* create text node */,
 	createAnchor: (text) => /* create anchor/comment */,
 	createFragment: () => /* create fragment */,
+	groupedFragments: false, // Set to true if the host retains fragments as parents.
 	getParent: (node) => /* optional physical parent lookup */,
 	removeNode: (node) => /* remove node */,
 	clearChildren: (parent, first, last) => /* optional guarded bulk clear */,
@@ -88,10 +89,11 @@ renderer.appendNode(fragment, element1, element2);
 
 ### `renderer.clearFragment(fragment)`
 
-Attempts to remove every rendered child of a connected fragment in one host
-operation. It returns `true` only when the host renderer implements
-`nodeOps.clearChildren` and confirms that the fragment owns the complete child
-range of its parent. Fragment anchors are restored automatically.
+Attempts to remove every child of a fragment in one host operation. On flat
+hosts, `nodeOps.clearChildren(parent, first, last)` must confirm that the
+fragment owns the complete child range. The core then restores the anchors.
+Hosts with `groupedFragments: true` receive `clearChildren(fragment)` and
+clear only that group. See [fragment support](../guides/custom-renderer.mdx#fragments).
 
 When the method returns `false`, callers must use ordinary node removal. The
 built-in `For` component does this automatically, so sibling content is never

@@ -9,6 +9,7 @@ Prefer `<For>` when:
 
 Key concepts:
 - **Keyed identity**: use `track="id"` (or equivalent) when items have stable IDs.
+- Without `track`, ordinary `For` uses item identity. A plain array gives a static list. Use a signal for structural changes.
 - **Indexed**: use `indexed` when you need the index as a reactive value (index changes should propagate without rebuilding items).
 - **Item method**: the child is called directly in each item's retained disposal scope; it is not a component boundary of its own.
 - **No `fallback` prop**: `For` does not accept `fallback`. Use `If` to render empty states.
@@ -16,6 +17,30 @@ Key concepts:
 In-place mutations:
 - If you mutate an array inside a signal (push/splice/sort), call `items.trigger()` so dependents rerun.
 - If you replace the array with a new array, assignment triggers automatically.
+
+### Replacing records by key (0.30.0)
+
+Ordinary `For` passes the original record to the item method. Use it for stable records with signal fields such as `{item.label}`. Replacing the array or calling `items.trigger()` cannot rerun a retained row’s setup to reread a plain field.
+
+When a refresh supplies new records for existing IDs, use `reactive` with `track`. Each key owns a stable item signal. Binding a derived field lets the same mounted node show the new record.
+
+```jsx
+import { $, For } from 'refui'
+
+export const Devices = ({ rows }) => (
+	<For entries={rows} track="id" reactive>
+		{({ item }) => <b>{$(() => item.value.label)}</b>}
+	</For>
+)
+```
+
+- With `rows = signal([{ id: 1, label: 'A' }])`, setting `rows.value = [{ id: 1, label: 'B' }]` updates the label after `await nextTick()`. Moving key `1` keeps its signal and row state. Removing it disposes that row.
+- Missing `track` or duplicate keys throw `TypeError` in reactive mode. Keep unchanged records by reference. Mutating a field on the same object does not notify the item signal.
+- `indexed` independently enables a live index. In TypeScript, `ForProps<Device, true>` describes reactive rows with a required track property.
+
+### List handles
+
+Use `expose` to receive the list API. With `track`, `getItem(key)` returns the last reconciled record, even in reactive mode. Await `nextTick()` after replacing the entries before reading it. `remove(key)` operates on the current entries, including pending edits, and uses item identity without `track`. `clear()` clears mounted rows and pending entries. Both mutations require a writable entries signal and throw for a plain array.
 
 ## 1.1) Selection at scale: `onCondition`
 
@@ -32,9 +57,31 @@ Pattern:
 Prefer it over repeating `computed(() => selectedId.value === rowId)` in every row.
 
 Empty state pattern (single-child branches):
-- `<If condition={$(() => items.value.length)}><For entries={items} track=\"id\">{({ item }) => <Row item={item} />}</For><Empty /></If>`
+- `<If condition={$(() => items.value.length)}><For entries={items} track="id">{({ item }) => <Row item={item} />}</For><Empty /></If>`
+
+### Selection
+
+For browser preset `class:` bindings alone, create one selector in the list owner. All rows share a subscription to `selectedId`. Changing selection updates bindings for the previous and next keys, including multiple elements with the same key.
+
+```jsx
+import { For } from 'refui'
+import { createClassSelector } from 'refui/browser'
+
+export function Choices({ rows, selectedId }) {
+	const isSelected = createClassSelector(selectedId)
+	return (
+		<For entries={rows} track="id">
+			{({ item }) => <button class:active={isSelected(item.id)}>{item.label}</button>}
+		</For>
+	)
+}
+```
+
+Pass the result straight to `class:active`. A fixed key produces a class binding descriptor. A signal key uses `onCondition` internally. Use `onCondition` directly for `If`, other props, or a readable boolean signal. The optional [compiler](compiler.md) can specialize eligible class-only matches with `classSelectors: true`.
 
 ## 2) When to use `UnKeyed` (extras)
+
+`UnKeyed` from `refui/extras` retains one item signal per **position**. After a swap, row-local state stays at the same position. With `<For track="id" reactive>`, it follows the key.
 
 Prefer unkeyed lists only when you have a measured reason, such as:
 - reorder-heavy scenarios where keyed identity causes too much node churn for your specific UI shape

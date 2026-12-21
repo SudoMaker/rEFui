@@ -22,6 +22,25 @@ import {
 } from 'refui/signal'
 import { cached } from 'refui/utils'
 
+test('collector setup receives no row arguments and restores its owner before rollback', function () {
+	const outer = new EffectScope()
+	const events = []
+	const failure = new Error('collector setup')
+	outer._call(function () {
+		assert.throws(() => collectDisposers(function () {
+			assert.equal(arguments.length, 0)
+			onDispose(() => {
+				events.push('rollback')
+				onDispose(() => events.push('owner'))
+			})
+			throw failure
+		}), error => error === failure)
+	})
+	assert.deepEqual(events, ['rollback'])
+	outer.destroy()
+	assert.deepEqual(events, ['rollback', 'owner'])
+})
+
 test('EffectScope owns a tracked effect and releases its cleanup', async function () {
 	const source = signal(0)
 	const events = []
@@ -1477,6 +1496,20 @@ test('derive settles signal-valued properties before later user effects', async 
 	disposeReader()
 })
 
+test('onCondition uses strict equality regardless of when NaN keys are registered', async function () {
+	const selected = signal(0)
+	const match = onCondition(selected)
+	const fixed = match(NaN)
+	const zero = match(-0)
+	assert.equal(zero.peek(), true)
+	selected.value = NaN
+	await nextTick()
+	const moving = match(signal(NaN))
+	assert.equal(fixed.peek(), false)
+	assert.equal(moving.peek(), false)
+	assert.equal(zero.peek(), false)
+})
+
 test('onCondition keeps shared matches live until the last consumer disposes', async function () {
 	const selected = signal('a')
 	const condition = signal('a')
@@ -1514,6 +1547,51 @@ test('onCondition keeps shared matches live until the last consumer disposes', a
 	assert.equal(selected.connected, false)
 })
 
+test('onCondition keeps fixed and moving conditions in sync across shared values', async function () {
+	const selected = signal(1)
+	const a = signal(1)
+	const b = signal(2)
+	const matches = onCondition(selected)
+	const fixedOne = matches(1)
+	const movingA = matches(a)
+	const owner = new EffectScope()
+	const movingB = owner._call(() => matches(b))
+	const fixedTwo = matches(2)
+	const values = () => [fixedOne, movingA, movingB, fixedTwo].map(match => match.peek())
+
+	assert.deepEqual(values(), [true, true, false, false])
+	a.value = 2
+	await nextTick()
+	assert.deepEqual(values(), [true, false, false, false])
+	selected.value = 2
+	await nextTick()
+	assert.deepEqual(values(), [false, true, true, true])
+	b.value = 1
+	await nextTick()
+	assert.deepEqual(values(), [false, true, false, true])
+	owner.destroy()
+	assert.equal(b.connected, false)
+	selected.value = 1
+	await nextTick()
+	assert.deepEqual(values(), [true, false, false, false])
+})
+
+test('onCondition releases each owned reference once, including callable disposer slots', function () {
+	const matches = onCondition(signal(1))
+	const owner = new EffectScope()
+	const first = owner._call(() => matches(1))
+	assert.equal(owner._call(() => matches(1)), first)
+	const slots = []
+	const dispose = collectDisposers(() => assert.equal(matches(1), first), undefined, slots)
+	const release = slots[0]
+	assert.equal(typeof release, 'function')
+	release()
+	dispose()
+	assert.equal(owner._call(() => matches(1)), first)
+	owner.destroy()
+	assert.notEqual(matches(1), first)
+})
+
 test('onCondition settles signal-valued matches before later user effects', async function () {
 	const selected = signal('a')
 	const condition = signal('a')
@@ -1537,4 +1615,122 @@ test('onCondition settles signal-valued matches before later user effects', asyn
 	assert.deepEqual(seen, [true])
 	disposeWriter()
 	disposeReader()
+})
+
+test('private disposer compaction preserves active cleanup order and batch flags', function () {
+	const calls = []
+	let destroyLast
+	const parent = new EffectScope()
+	parent._call(function () {
+		onDispose(function (batch) { calls.push(['first', batch]); destroyLast() })
+		onDispose(function (batch) { calls.push(['middle', batch]) })
+		destroyLast = collectDisposers(function () {}, function (batch) { calls.push(['last', batch]) })
+	})
+	parent.destroy()
+	assert.deepEqual(calls, [['first', true], ['last', undefined], ['middle', true]])
+})
+
+test('nested cleanup can retire a sibling while a rerunning effect acquires a new store', async function () {
+	const source = signal(0)
+	const calls = []
+	const stop = watch(function () {
+		const n = source.value
+		let last
+		onDispose(function () {
+			calls.push('first ' + n)
+			if (n === 0) onDispose(() => calls.push('next'))
+			last()
+		})
+		onDispose(() => calls.push('middle ' + n))
+		last = collectDisposers(function () {
+			onDispose(() => calls.push('last ' + n))
+		})
+	})
+	source.value = 1
+	await nextTick()
+	assert.deepEqual(calls, ['first 0', 'last 0', 'middle 0'])
+	stop()
+	assert.deepEqual(calls, ['first 0', 'last 0', 'middle 0', 'next', 'first 1', 'last 1', 'middle 1'])
+})
+
+test('repeated child disposal compacts trailing slots and preserves one overlapping child', function () {
+	const owner = new EffectScope()
+	const createChild = function () { return new EffectScope() }
+	const first = owner._call(createChild)
+	const last = owner._call(createChild)
+	const store = owner.disposers
+
+	first.destroy()
+	assert.equal(store.length, 1)
+	assert.equal(store[0], last.destroy)
+	last.destroy()
+	assert.equal(store.length, 0)
+
+	for (let i = 0; i < 128; i++) owner._call(createChild).destroy()
+	assert.equal(store.length, 0)
+	owner.destroy()
+})
+
+test('retiring a child preserves caller-provided disposer slots', function () {
+	const provided = []
+	const child = new EffectScope(null, false, provided)
+	assert.equal(provided[0], child.destroy)
+	child.destroy()
+	assert.equal(provided.length, 1)
+	assert.notEqual(provided[0], child.destroy)
+	assert.doesNotThrow(provided[0])
+})
+
+test('copying an internal disposer list does not transfer ownership to a caller', function () {
+	const owner = new EffectScope()
+	const child = owner._call(() => new EffectScope())
+	child.destroy()
+	const provided = Object.assign([], owner.disposers)
+	const external = new EffectScope(null, false, provided)
+	external.destroy()
+	assert.equal(provided.length, 1)
+	assert.doesNotThrow(provided[0])
+	owner.destroy()
+})
+
+test('private bindings, callbacks and overflow records dispose once in registration order', function () {
+	for (const before of [0, 1, 2, 3]) {
+		const events = []
+		const owner = EffectScope._owned(() => events.push('owner'))
+		owner._setup(() => {
+			for (let i = 0; i < 4; i++) {
+				if (i === before) onDispose(() => events.push('callback'))
+				EffectScope._retain({ destroy(batch) {
+					assert.equal(batch, true)
+					events.push(i)
+					owner.destroy()
+					if (i !== 1) throw new Error(String(i))
+				} })
+			}
+		})
+		assert.throws(() => owner.destroy(), error => {
+			assert.ok(error instanceof AggregateError)
+			assert.deepEqual(error.errors.map(e => e.message), ['0', '2', '3'])
+			return true
+		})
+		owner.destroy()
+		const expected = ['owner', 0, 1, 2, 3]
+		expected.splice(before + 1, 0, 'callback')
+		assert.deepEqual(events, expected)
+	}
+})
+
+test('failed private setup releases both bindings before queued effects run', async function () {
+	const label = signal('initial')
+	const seen = []
+	const owner = EffectScope._owned(() => assert.fail('incomplete mount'))
+	assert.throws(() => owner._setup(() => {
+		EffectScope._bind(label, seen, function () { this._target.push(this.sources.peek()) })
+		EffectScope._retain({ destroy() { seen.push('released') } })
+		label.value = 'pending'
+		throw new Error('failed mount')
+	}), /failed mount/)
+	await nextTick()
+	assert.equal(label.connected, false)
+	assert.deepEqual(seen, ['initial', 'released'])
 })

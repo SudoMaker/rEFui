@@ -77,6 +77,8 @@ Loop traps:
 - `useEffect` cleanup runs before re-run and on dispose; don't treat cleanup as "unmount" if the effect depends on signals.
 - Creating an `AbortController` inside a reactive effect ties it to that dependency; aborts fire whenever the effect re-runs.
 
+For `Fn`, put resources owned by a branch inside its returned render function or component. Preparing a replacement can run before the previous cleanup. Clearing the branch can dispose its scope before host removal runs. Check the tree after `await nextTick()`, including when a cleared node is selected again.
+
 ## 6) DOM props vs attributes (SVG gotchas)
 
 If a prop seems ignored or throws (common with SVG):
@@ -85,13 +87,18 @@ If a prop seems ignored or throws (common with SVG):
 If you must force a property write:
 - Use `prop:*`.
 
+If an initial select value is ignored, use `<select defer:value={chosen}>` so the options exist at the first write. A signal stays reactive. Changes to the children alone do not replay the write.
+
 ## 7) Lists and identity
 
 - Use `<For entries={items} track="id">` for stable identity.
+- If a refresh replaces plain records with the same IDs, a retained row still holds its original item. In 0.30.0, use `<For entries={items} track="id" reactive>` and bind `{$(() => item.value.name)}`. Supply unique keys. A direct `{item.value.name}` still takes a snapshot.
+- If you mutate fields on the same object, `items.trigger()` can reconcile the list without notifying the row’s item signal. Use a new record or change a nested signal directly.
 - If your app wires a **custom** list refresh signal (e.g., `const [whenRefresh, refresh] = useAction()` where each list item subscribes via `whenRefresh(fn)`), calling `refresh()` immediately after swapping the list can re-trigger fetches on *old* instances before `<For>` disposes them; defer with `nextTick` or guard by section to avoid duplicate requests.
 - If you reorder with in-place mutations, remember `items.trigger()`.
-- For perf experiments and reorder-heavy scenarios, consider `UnKeyed` from `refui/extras/unkeyed.js` (but treat it as a deliberate choice).
+- For perf experiments and reorder-heavy scenarios, consider `UnKeyed` from `refui/extras` (but treat it as a deliberate choice). Its item signals belong to positions.
 - For large lists with selection/highlight, prefer `onCondition(selectedId)` to create per-row match signals instead of repeating `computed(() => selectedId.value === rowId)` everywhere.
+- For browser preset `class:` bindings alone, share `createClassSelector(selectedId)` from `refui/browser` in the list owner. A fixed-key match is a descriptor for the directive. See [selection](lists-cache-memo.md#selection).
 
 ## 8) Control-flow components have strict child rules
 

@@ -25,6 +25,14 @@ import { R } from 'refui/reflow'
 let renderer = R
 let Fragment = R.Fragment
 
+// Evaluate JSX expressions now, but keep Reflow's host work lazy until mount.
+export function block(render, ...values) {
+	if (renderer !== R) return render(renderer, ...values)
+	return function(host) {
+		return render(host, ...values)
+	}
+}
+
 function jsx(tag, props, key) {
 	if (key !== undefined && key !== null) {
 		props.key = key

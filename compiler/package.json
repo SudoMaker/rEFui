@@ -1,0 +1,65 @@
+{
+  "name": "refui-compiler",
+  "version": "0.30.0",
+  "description": "Optimize rEFui renderer calls and automatic JSX output with SWC",
+  "type": "module",
+  "main": "./src/index.js",
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "default": "./src/index.js"
+    },
+    "./rdev": {
+      "types": "./src/rdev.d.ts",
+      "default": "./src/rdev.js"
+    },
+    "./rspack": {
+      "types": "./src/rspack.d.ts",
+      "default": "./src/rspack.js"
+    },
+    "./vite": {
+      "types": "./src/vite.d.ts",
+      "default": "./src/vite.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.js && tsc -p test/types"
+  },
+  "dependencies": {
+    "parse5": "^7.3.0"
+  },
+  "devDependencies": {
+    "@rspack/core": "^2.2.8",
+    "@swc/core": "^1.16.1",
+    "esbuild": "^0.27.4",
+    "jsdom": "^29.1.1",
+    "refui": "file:..",
+    "typescript": "^6.0.3",
+    "vite": "^8.2.2"
+  },
+  "peerDependencies": {
+    "@rspack/core": "^2.0.0",
+    "@swc/core": "^1.16.1",
+    "vite": "^7.0.0 || ^8.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@rspack/core": {
+      "optional": true
+    },
+    "vite": {
+      "optional": true
+    }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/SudoMaker/rEFui.git",
+    "directory": "compiler"
+  },
+  "author": "Yukino Song <yukino@sudomaker.com>",
+  "license": "Apache-2.0"
+}

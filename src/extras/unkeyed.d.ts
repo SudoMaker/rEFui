@@ -21,7 +21,7 @@
 import type { MaybeSignal, Signal } from '../signal.js'
 import type { RenderFunction, ForProps, ForMethod } from '../components.js'
 
-export type UnKeyedProps<T = unknown> = Omit<ForProps<T>, 'entries' | 'track' | 'children'> & {
+export type UnKeyedProps<T = unknown> = Omit<ForProps<T>, 'entries' | 'track' | 'reactive' | 'children'> & {
 	entries: MaybeSignal<T[]>
 	children?: ForMethod<Signal<T>>
 }

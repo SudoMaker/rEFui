@@ -5,6 +5,7 @@ import test from 'node:test'
 import { Fn, createComponent, dispose, render } from 'refui/components'
 import { createHTMLRenderer } from 'refui/html'
 import { nextTick, onDispose, signal, watch } from 'refui/signal'
+import { fragmentHTML } from './expected-html.js'
 
 for (const observerFirst of [true, false]) {
 	for (const change of ['replace', 'clear result', 'clear handler', 'dispose owner']) {
@@ -28,7 +29,7 @@ for (const observerFirst of [true, false]) {
 			const node = render(instance, R)
 			if (!observerFirst) observe()
 			await nextTick()
-			assert.equal(R.serialize(node), '<i>old</i>')
+			assert.equal(R.serialize(node), fragmentHTML('Fn', '<i>old</i>'))
 
 			try {
 				if (observerFirst) fail.value = true
@@ -39,7 +40,7 @@ for (const observerFirst of [true, false]) {
 				if (!observerFirst) fail.value = true
 				await assert.rejects(nextTick(), function (error) { return error === failure })
 				await nextTick()
-				assert.equal(R.serialize(node), change === 'replace' ? '<b>new</b>' : '')
+				assert.equal(R.serialize(node), fragmentHTML('Fn', change === 'replace' ? '<b>new</b>' : ''))
 				assert.equal(disposals, 1)
 				// Let Node observe ignored rejected promises; catching nextTick alone
 				// must not produce a second rejection from the deferred removal.
@@ -49,20 +50,77 @@ for (const observerFirst of [true, false]) {
 				dispose(instance)
 				await nextTick()
 			}
-			assert.equal(R.serialize(node), '')
+			assert.equal(R.serialize(node), fragmentHTML('Fn'))
 			assert.equal(disposals, 1)
 		})
 	}
 }
+
+test('Fn retires the previous branch when an error handler renders a fallback', async function () {
+	const R = createHTMLRenderer()
+	const mode = signal('ready')
+	const source = signal('live')
+	const view = createComponent(Fn, {
+		catch: () => R.c('b', null, 'fallback')
+	}, function () {
+		const value = mode.value
+		if (!value) return null
+		return function () {
+			if (value === 'fail') throw new Error('render failed')
+			return R.c('i', null, source)
+		}
+	})
+	const node = render(view, R)
+	assert.equal(R.serialize(node), fragmentHTML('Fn', '<i>live</i>'))
+	mode.value = 'fail'
+	await nextTick()
+	assert.equal(R.serialize(node), fragmentHTML('Fn', '<b>fallback</b>'))
+	assert.equal(source.connected, false)
+	mode.value = null
+	await nextTick()
+	assert.equal(R.serialize(node), fragmentHTML('Fn'))
+	dispose(view)
+})
+
+test('Fn removes the old branch before mounting a successful replacement', async function () {
+	const R = createHTMLRenderer()
+	const result = signal('old')
+	const changes = []
+	const append = R.appendNode
+	const remove = R.removeNode
+	const instance = createComponent(Fn, {}, function () {
+		const text = result.value
+		return function () { return R.c('i', null, text) }
+	})
+	const fragment = render(instance, R)
+	R.appendNode = function (target, ...nodes) {
+		if (target === fragment) changes.push(['before append', R.serialize(fragment)])
+		return append(target, ...nodes)
+	}
+	R.removeNode = function (node) {
+		changes.push(['remove', R.serialize(node)])
+		return remove(node)
+	}
+
+	try {
+		result.value = 'new'
+		await nextTick()
+		assert.deepEqual(changes, [['remove', '<i>old</i>'], ['before append', fragmentHTML('Fn')]])
+		assert.equal(R.serialize(fragment), fragmentHTML('Fn', '<i>new</i>'))
+	} finally {
+		dispose(instance)
+		await nextTick()
+	}
+})
 
 test('Fn removal remains deferred until the scheduler settles', async function () {
 	const R = createHTMLRenderer()
 	const instance = createComponent(Fn, {}, function () { return R.c('i', null, 'old') })
 	const node = render(instance, R)
 	dispose(instance)
-	assert.equal(R.serialize(node), '<i>old</i>')
+	assert.equal(R.serialize(node), fragmentHTML('Fn', '<i>old</i>'))
 	await nextTick()
-	assert.equal(R.serialize(node), '')
+	assert.equal(R.serialize(node), fragmentHTML('Fn'))
 })
 
 for (const failedTick of [false, true]) {
@@ -93,3 +151,35 @@ for (const failedTick of [false, true]) {
 		assert.match(child.stderr, /Error: renderer removal failure/)
 	})
 }
+
+test('Fn keeps its owner cleanup store bounded across overlapping replacements', async function () {
+	const R = createHTMLRenderer()
+	const current = signal(0)
+	const cleaned = []
+	const instance = createComponent(Fn, {}, function () {
+		const value = current.value
+		return function () {
+			onDispose(() => cleaned.push(value))
+			return R.c('i', null, value)
+		}
+	})
+	const root = R.c('main', null, render(instance, R))
+	await nextTick()
+	const store = instance.disposers
+	const initialLength = store.length
+	try {
+		for (let i = 1; i <= 128; i++) {
+			current.value = i
+			await nextTick()
+			assert.equal(instance.disposers, store)
+			assert.equal(store.length, initialLength)
+			assert.equal(R.serialize(root), `<main>${fragmentHTML('Fn', `<i>${i}</i>`)}</main>`)
+		}
+		assert.deepEqual(cleaned, Array.from({ length: 128 }, (_, i) => i))
+	} finally {
+		dispose(instance)
+		await nextTick()
+	}
+	assert.deepEqual(cleaned, Array.from({ length: 129 }, (_, i) => i))
+	assert.equal(R.serialize(root), `<main>${fragmentHTML('Fn')}</main>`)
+})
