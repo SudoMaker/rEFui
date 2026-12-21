@@ -9,10 +9,11 @@
   "scripts": {
     "dev": "methanol dev",
     "build": "methanol build",
-    "serve": "methanol serve"
+    "serve": "methanol serve",
+    "publish": "methanol publish"
   },
   "devDependencies": {
-    "methanol": "^0.2.2",
+    "methanol": "^0.2.3",
     "pagefind": "^1.6.0",
     "refui": "link:..",
     "vite-plugin-sitemap": "^0.11.0"

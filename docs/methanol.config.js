@@ -7,6 +7,7 @@ export default ({ mode }) => ({
 		repoBase: 'https://github.com/SudoMaker/rEFui/tree/main/docs/pages/'
 	},
 	publicDir: './assets',
+	navigation: 'hybrid',
 	hosting: 'cloudflare-pages',
 	deploy: { project: 'refui' },
 	pagefind: true,
