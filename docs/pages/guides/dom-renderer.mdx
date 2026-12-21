@@ -36,6 +36,26 @@ const renderer = createDOMRenderer({
 ```
 This reuses all DOM renderer behaviors: signal-aware text/props, event normalization, namespaces, and macros.
 
+## Native layout and properties
+
+For a native document that exposes both `registerNativeElement` and
+`layoutScheduling`, renderer creation selects `'microtask'` by default.
+This lets a burst of writes share a layout pass. Pass
+`createDOMRenderer({ doc, layoutScheduling: 'sync' })` for synchronous layout.
+Use the same policy for renderers sharing one document. The last renderer
+sets the document-wide policy. Browser documents keep their normal behavior.
+
+On native documents with `registerNativeElement`, development builds warn
+if a property is missing after alias resolution. Assignment still runs.
+Check the control’s native property name or use `prop:metadata` to attach
+application data intentionally. Attributes, listeners, macros and custom
+directives follow their own handlers.
+
+Keep the renderer’s default range anchors. A native host should retain
+comments and empty text in sibling order and omit them from native view
+counts. A text control can start receiving content later when a text signal
+changes from empty to nonempty.
+
 ## Usage with JSX
 
 For instructions on how to set up JSX, please see the [JSX Setup Guide](jsx-setup.mdx). It covers both the preferred **Classic Transform** and the **Automatic Runtime**.
@@ -182,6 +202,25 @@ const MyComponent = () => {
 	);
 };
 ```
+
+### Deferred properties (`defer:`)
+
+Use `defer:property` to set a DOM property after the renderer inserts the
+element's initial children. Ordinary props and `$ref` keep their usual timing.
+
+For example, use `defer:value` on a select so its options exist when the
+value is set:
+
+```jsx
+<select defer:value={chosen}>
+	<option value="a">A</option>
+	<option value="b">B</option>
+</select>
+```
+
+Signal values stay reactive. Changing the children alone does not write the
+property again. You can also defer a directive, for example
+`defer:attr:title={title}`.
 
 ### Conditional Class Application
 

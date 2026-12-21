@@ -36,11 +36,12 @@ When portals aren’t available (or version mismatch):
 
 ### Parse component (browser DOM)
 
-Prefer `Parse` (from `refui/extras/parse.js`, name/path may vary) when:
+Prefer `Parse` (from `refui/extras`) when:
 - You have trusted-ish HTML that must be turned into DOM nodes (e.g., sanitized content).
 - You need to map/transform tags to rEFui nodes while keeping reactivity manageable.
 
 Guidance:
+- Supply a parser via the `parser` prop. `Parse` calls it as `parser({ source, onAppend }, ...children)`. The parser determines how to interpret the source.
 - Treat it as an escape hatch; sanitize if content is user-controlled.
 - Keep parsing outside hot paths; cache results when possible.
 
@@ -57,6 +58,7 @@ Prefer `defineCustomElement` (from `refui/extras` / extras module) when:
 - You need framework-agnostic embedding.
 
 Guidance:
+- In 0.30.0, call `defineCustomElement.call(renderer, name, component, options)` with the DOM renderer as the receiver.
 - Keep the element boundary small; treat it like a micro-app root.
 - Keep external API as attributes/properties and events; internally map them to signals.
 

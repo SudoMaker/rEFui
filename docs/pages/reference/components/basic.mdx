@@ -51,7 +51,9 @@ const AppAlternative = ({ value }) => {
 
 ## For
 
-Renders a list of items from a signal that resolves to an array (or any value exposing the signal interface like `.value` and `.trigger()`). `For` is reactive to the list change itself, with a highly optimized reconcile algorithm that only executes the least necessary steps to update the list. Passing a plain array renders a static snapshot; updates and the imperative helpers require a reactive signal.
+Renders a list of items from an array or a signal containing an array. Passing
+a plain array renders a static snapshot. To update the list, assign a new array
+to the signal or call `.trigger()` after editing the array in place.
 
 The child of `<For>` must be an **item method** that accepts `{ item, index }` and returns a renderable value. It can be declared inline or as a separate function, but it is not constructed as a component.
 
@@ -66,7 +68,33 @@ optional capability, use ordinary individual removal.
 
 Items are tracked by the value of each entry by default, but when you're replacing the whole array by loading it from other sources, provide a `track` prop with the name of the key property in your data objects. Keys must be unique within the list. You can also set `indexed={true}` to receive a signal containing the item's current index in the child props object: `({ item, index })`.
 
-**Note**: If you directly modify a non-signal property on an `item` from the list, the UI will not update. For lists with reactive items that need granular updates, use the [`UnKeyed`](extras.mdx#unkeyed) component instead.
+### Immutable records
+
+Use `reactive` with `track` to receive a signal for each keyed item. Replacing
+a record with the same key updates its bindings and preserves the mounted row,
+including focus. Moving the key preserves the signal. Removing it disposes the
+row. `expose.getItem(key)` returns the record for the mounted row.
+
+```jsx
+import { signal, For, $ } from 'refui'
+
+const devices = signal([{ id: 1, name: 'Desk' }])
+const Devices = () => (
+    <For entries={devices} track="id" reactive>
+        {({ item }) => <span>{$(() => item.value.name)}</span>}
+    </For>
+)
+devices.value = [{ id: 1, name: 'Studio' }]
+```
+
+Keep unchanged object references when refreshing a list. A new object wakes
+its subscribers even when all fields compare equal. Mutating a plain field in
+place does not notify them. Missing `track` and duplicate keys raise a
+`TypeError` in reactive mode. Without `reactive`, the item method receives
+the original entry. For rows identified by position, use
+[`UnKeyed`](extras.mdx#unkeyed).
+
+### Example with signals inside each record
 
 ```jsx
 import { signal, For, $ } from 'refui';
@@ -149,9 +177,13 @@ For large lists, avoid global state that triggers a full list re-render. Instead
 
 The `<For>` component exposes several methods via its optional `expose` prop (v0.8.0+), allowing you to interact with the list imperatively.
 
--   `getItem(key)`: Retrieves the original data item associated with a given key. (Only available when `track` is used).
--   `remove(key)`: Removes an item from the list by its key. (Only available when `track` is used).
--   `clear()`: Removes all items from the list.
+-   `getItem(key)` returns the last reconciled record for a tracked key, or `undefined` if absent. With `reactive`, this returns the record itself. After replacing the array, await `nextTick()` before reading the mounted result.
+-   `remove(key)` splices the matching entry from the current array and triggers the signal. Without `track`, pass the entry itself. A missing key has no effect.
+-   `clear()` clears the mounted rows and resets a nonempty source to an empty array.
+
+Both mutations use the latest signal value, even before a pending render runs.
+They require a writable `entries` signal. Calling either on a plain array throws
+a `TypeError` before changing the array or its rendered rows.
 
 Here's an example of how to use them:
 
